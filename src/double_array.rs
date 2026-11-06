@@ -824,7 +824,8 @@ impl State {
     /// `s` at or above `e`, the serial search finds no fit below `s` either: `s` if it still fits,
     /// else the lowest fit past it. The floors it learns are the lowest candidates at or above
     /// `e`; the earlier search's are those if they still are candidates. A serial search that
-    /// reaches the cap jumps, and so differs: it does not reach it within `SEARCH_CAP` words of `e`.
+    /// reaches the cap jumps, and so differs: it does not reach it within `SEARCH_CAP` words of `e`;
+    /// and one that opens a round past the last word refuses: it does not for a fit at or below it.
     #[inline(always)]
     fn validate(
         &mut self,
@@ -867,7 +868,9 @@ impl State {
                 }
             }
         };
-        if !near(s) {
+        // A fit past the last word can lie in a round the serial search opens past it, and so
+        // refuses; the round that holds a fit at or below it opens at or below the fit's word.
+        if s / 64 > lim.last_word || !near(s) {
             return None;
         }
         // The earlier search's lowest candidate `x` at or above `es`: none lies below it now
@@ -1359,8 +1362,9 @@ struct Finds {
 /// from the block's first slot, and so finds the lowest fit at or above it (it may run past the
 /// block's end, never past a fit); the lowest of all the fits found is the serial search's, once
 /// every block below the lowest block that found one is searched — and a thread stops claiming
-/// only past that block. The floors are the lowest of the blocks' too. So the bases are the serial
-/// ones for any thread count and any schedule, and nothing is copied or validated.
+/// only past that block. The floors are the lowest of the blocks' too. A fit past the last word a
+/// base can use, or none, is left to the serial search. So the bases are the serial ones for any
+/// thread count and any schedule, and nothing is copied or validated.
 ///
 /// The calling thread writes the state and the job only while no helper reads them: it opens a
 /// job by `epoch` (Release), closes it by `closed`, and waits for `active` to fall to 0. A helper
@@ -1635,8 +1639,9 @@ impl<'a> Team<'a> {
         let (fit, first, pair) = (low(|f| &f.fit), low(|f| &f.first), low(|f| &f.pair));
         // SAFETY: the job is closed and no helper is in `active`.
         let (s, job) = unsafe { (&mut **self.s.get(), &*self.job.get()) };
-        if fit == usize::MAX {
-            // No fit below the last word a base can use: the serial search's own error.
+        if fit == usize::MAX || fit / 64 > lim.last_word {
+            // No fit, or one past the last word a base can use: whether the serial search refuses
+            // depends on where its rounds open, so it answers itself.
             return s.search_row(labels, key, &job.rel, lim);
         }
         let some = |x: usize| (x != usize::MAX).then_some(x);
@@ -2662,6 +2667,111 @@ mod tests {
             panic: 1,
         };
         assert_ne!(placed_with_fault(&t, max_label, true, fault), Some(false));
+    }
+
+    /// The row the crafted states below place: labels 1, 2 and 3, of an alphabet of 4.
+    const ROW: [u16; 3] = [1, 2, 3];
+    const KEY: Key = Key { pair: 0, set: 0 };
+
+    fn limits(last_word: usize) -> Limits {
+        Limits {
+            span: WINDOW,
+            last_word,
+            max_label: 4,
+        }
+    }
+
+    /// A state whose slots below word 61 are all in use but `free`, and whose rows of [`ROW`]'s
+    /// labels start their searches at slot `floor`, the set's floor — above the lowest free slot,
+    /// so that they learn no other floor.
+    fn crafted(free: &[usize], floor: usize) -> State {
+        let below = 64 * 61;
+        let keys = Keys {
+            of: vec![KEY],
+            pairs: 1,
+            sets: 1,
+        };
+        let mut o = Occupancy::new(4);
+        for s in (0..below).filter(|s| !free.contains(s)) {
+            o.take(s);
+        }
+        let mut floors = Floors::new(4, &keys);
+        floors.all[0] = floor;
+        State {
+            o,
+            floors,
+            lo: 0,
+            top: below - 1,
+            used: below - free.len(),
+            singles: 0,
+        }
+    }
+
+    /// The serial search refuses once the round that would hold the fit opens past the last word
+    /// a base can use, though a round opening at or below it can return a fit up to 31 words past
+    /// it. Round starts depend on where a search began, so a helper's fit there, listed or found
+    /// by the search resumed past its round, is one the serial search may never reach.
+    #[test]
+    fn validate_refuses_a_fit_past_the_rounds_the_serial_search_opens() {
+        let mut rel = Vec::new();
+        relative(&ROW, &mut rel);
+        // Listed: the helper's round from word 20 lists fits at words 20 and 51. A row placed
+        // meanwhile takes word 20's, and the serial round from slot 1 280 then opens at word 51,
+        // past the last word, 40.
+        // Resumed: the helper's round from word 10 lists word 10's fit and ends at word 42. Once
+        // that fit is taken, the serial rounds open at words 12 and 61, the second past the last
+        // word, 45; the search resumed at word 42 opens at word 43 and reaches the fit at word 61.
+        for (last_word, floor, free, listed) in [
+            (
+                40,
+                1280,
+                vec![5, 1280, 1281, 1282, 3264, 3265, 3266],
+                vec![1280, 3264],
+            ),
+            (45, 640, vec![5, 640, 641, 642, 768, 2752], vec![640]),
+        ] {
+            let lim = limits(last_word);
+            let old = crafted(&free, floor);
+            let (es, f) = old.speculate(&ROW, KEY, &rel, lim);
+            assert_eq!(f.fits[..f.n], listed);
+            let mut now = old.clone();
+            now.commit(&ROW, KEY, f.fits[0], None, None, 4).unwrap();
+            assert!(now.clone().search_row(&ROW, KEY, &rel, lim).is_err());
+            assert_eq!(
+                now.validate(&ROW, KEY, &rel, lim, es, f),
+                None,
+                "last word {last_word}"
+            );
+        }
+    }
+
+    /// The same for the team: from word 20 the serial rounds open at words 25 and 60, the second
+    /// past the last word, 55; the team's second block opens at word 52 and reaches the fit at
+    /// word 60.
+    #[test]
+    fn the_team_refuses_a_fit_past_the_rounds_the_serial_search_opens() {
+        // Node 1 is a row of `ROW`'s labels.
+        let t = Trie::build(&[4, 1, 4, 2, 4, 3], &[0, 2, 4, 6], 0);
+        assert_eq!(t.label[t.kids(1)], ROW);
+        let lim = limits(55);
+        let s = crafted(&[5, 1600, 3328, 3840, 3841, 3842], 1280);
+        let mut rel = Vec::new();
+        relative(&ROW, &mut rel);
+        assert!(s.clone().search_row(&ROW, KEY, &rel, lim).is_err());
+        for threads in [1, 2, 8] {
+            for avx2 in [false, true] {
+                let mut p = Placer {
+                    t: &t,
+                    lim,
+                    s: s.clone(),
+                    base: vec![0; t.label.len()],
+                };
+                assert!(
+                    Team::run(&mut p, &[1], &[KEY], threads, avx2).is_err(),
+                    "{threads} threads, AVX2 {avx2}"
+                );
+            }
+        }
     }
 
     #[test]
