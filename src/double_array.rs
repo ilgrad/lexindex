@@ -1131,7 +1131,16 @@ impl<'a> Pipeline<'a> {
         #[cfg(not(target_arch = "x86_64"))]
         let _ = avx2;
         std::thread::scope(|scope| {
-            for _ in 1..threads {
+            // Before the first spawn: `Scope::spawn` panics when the OS refuses a thread, and the
+            // helpers already started must stop for the scope to end.
+            let _stop = Stop(&pl.stop);
+            #[cfg_attr(
+                not(test),
+                expect(unused_variables, reason = "only a test's fault reads it")
+            )]
+            for i in 1..threads {
+                #[cfg(test)]
+                assert_ne!(fault().refuse, i, "the OS refused helper {i}");
                 scope.spawn(|| {
                     #[cfg(target_arch = "x86_64")]
                     if avx2 {
@@ -1141,7 +1150,6 @@ impl<'a> Pipeline<'a> {
                     pl.help();
                 });
             }
-            let _stop = Stop(&pl.stop);
             #[cfg(target_arch = "x86_64")]
             if avx2 {
                 // SAFETY: the CPU has AVX2.
@@ -1301,6 +1309,26 @@ impl Drop for Stop<'_> {
     }
 }
 
+/// A fault a test injects into the parallel placements the thread that sets it runs: helper
+/// `refuse` (1 and up) does not start, as `Scope::spawn` panics when the OS refuses a thread, and
+/// team helper `panic` panics inside its first open job. 0 for none.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+struct Fault {
+    refuse: usize,
+    panic: usize,
+}
+
+#[cfg(test)]
+thread_local!(static FAULT: std::cell::Cell<Fault> = const {
+    std::cell::Cell::new(Fault { refuse: 0, panic: 0 })
+});
+
+#[cfg(test)]
+fn fault() -> Fault {
+    FAULT.with(std::cell::Cell::get)
+}
+
 /// Place the rows that the [`Team`] searches with it, rather than with the [`Pipeline`].
 const TEAM: bool = true;
 
@@ -1350,6 +1378,26 @@ struct Team<'a> {
     best: AtomicUsize,
     quit: AtomicBool,
     finds: Vec<Finds>,
+    /// The helper a test has panic inside its first open job, 0 for none.
+    #[cfg(test)]
+    panics: usize,
+}
+
+/// A helper's count in [`Team`]'s `active`, given back when it leaves the job — by a panic too,
+/// or the calling thread waits for it for ever.
+struct Active<'a>(&'a AtomicUsize);
+
+impl<'a> Active<'a> {
+    fn enter(active: &'a AtomicUsize) -> Self {
+        active.fetch_add(1, SeqCst);
+        Active(active)
+    }
+}
+
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Release);
+    }
 }
 
 // SAFETY: `s` and `job` are only written by the calling thread while no helper is in `active` for
@@ -1391,6 +1439,8 @@ impl<'a> Team<'a> {
                     pair: AtomicUsize::new(usize::MAX),
                 })
                 .collect(),
+            #[cfg(test)]
+            panics: fault().panic,
         };
         let base = &mut p.base;
         // As in `Pipeline::run`: each thread enters the caller's build, AVX2 only where it can.
@@ -1401,6 +1451,8 @@ impl<'a> Team<'a> {
         std::thread::scope(|scope| {
             let _quit = Stop(&team.quit);
             for slot in 1..threads {
+                #[cfg(test)]
+                assert_ne!(fault().refuse, slot, "the OS refused helper {slot}");
                 let team = &team;
                 scope.spawn(move || {
                     #[cfg(target_arch = "x86_64")]
@@ -1464,11 +1516,12 @@ impl<'a> Team<'a> {
             }
             seen = e;
             idle = 0;
-            self.active.fetch_add(1, SeqCst);
+            let _active = Active::enter(&self.active);
             if self.closed.load(SeqCst) < seen {
+                #[cfg(test)]
+                assert_ne!(self.panics, slot, "helper {slot} failed inside a job");
                 self.work(slot);
             }
-            self.active.fetch_sub(1, Release);
         }
     }
 
@@ -2556,6 +2609,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// What `place_with` over `t` with 8 threads did on a thread of its own, `fault` injected:
+    /// `Some(true)` if it placed, `None` if it panicked; this panics if it is still running after
+    /// five minutes, that is if it hung.
+    fn placed_with_fault(
+        t: &std::sync::Arc<Trie>,
+        max_label: usize,
+        team: bool,
+        fault: Fault,
+    ) -> Option<bool> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = std::sync::Arc::clone(t);
+        std::thread::spawn(move || {
+            FAULT.with(|f| f.set(fault));
+            let placed = place_with(&t, max_label, 8, false, team).is_ok();
+            tx.send(placed).ok();
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(300)) {
+            Ok(placed) => Some(placed),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("the placement hung (team {team})")
+            }
+        }
+    }
+
+    /// A helper the OS refuses to start makes `Scope::spawn` panic: the helpers already started
+    /// must stop, so that the scope can end and the panic reach the caller.
+    #[test]
+    fn a_helper_that_cannot_start_ends_the_placement_rather_than_hangs_it() {
+        let (t, max_label) = wide_trie();
+        let t = std::sync::Arc::new(t);
+        for team in [false, true] {
+            let fault = Fault {
+                refuse: 3,
+                panic: 0,
+            };
+            assert_eq!(placed_with_fault(&t, max_label, team, fault), None);
+        }
+    }
+
+    /// A team helper that panics while it counts in `active` must still leave it, or the calling
+    /// thread waits for it for ever. Should the helper never find a job open, the build ends well.
+    #[test]
+    fn a_team_helper_that_panics_in_a_job_ends_the_placement_rather_than_hangs_it() {
+        let (t, max_label) = wide_trie();
+        let t = std::sync::Arc::new(t);
+        let fault = Fault {
+            refuse: 0,
+            panic: 1,
+        };
+        assert_ne!(placed_with_fault(&t, max_label, true, fault), Some(false));
     }
 
     #[test]
