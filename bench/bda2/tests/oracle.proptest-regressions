@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc e8904fa9213e19b89d8e1553083f236ecf7063d7029cc954896161cd1e5d844c # shrinks to mut keys = ["aa", "", "", "", "", "", "", "", "", "", "a", "", "", "", "aab"], probes = [], inline_max = 0
+cc 0d90c5fdaf27cc529d19d9c8f4a1b09d77459ee5db9673ded32a949d987b5130 # shrinks to mut keys = ["a", "", "aba", "aa", "", "", "", "", "a", "a", "é", "a", "жa", "", "", "", "", "", "", "a", "", "", "", "aa", "bb", "", "a", "", "", "b", "", "ac", "a", ""], probes = [], inline_max = 1
