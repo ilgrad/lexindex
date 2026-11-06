@@ -24,11 +24,12 @@
 //! runs past the array or an id past the end: the walks then read without a bounds check, and a
 //! crafted blob answers wrong ids, never out-of-range ones.
 
+use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::mem::MaybeUninit;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
 use std::sync::{Mutex, RwLock};
 
 use crate::IndexError;
@@ -1021,7 +1022,20 @@ fn place_with(t: &Trie, max_label: usize, threads: usize) -> Result<Vec<u32>, In
         base: vec![0; t.label.len()],
     };
     let mut rel = Vec::new();
-    if threads > 1 && wide >= PARALLEL_ROWS && max_label >= PARALLEL_LABELS {
+    if TEAM && threads > 1 && wide >= PARALLEL_ROWS && max_label >= PARALLEL_LABELS {
+        // The team searches the rows of `TEAM_MIN` children or more; the narrower ones are a round
+        // or two each, shorter than waking it.
+        let team = rows.partition_point(|&v| t.kids(v as usize).len() >= TEAM_MIN);
+        Team::run(
+            &mut p,
+            &rows[..team],
+            &keys.of[..team],
+            threads.min(MAX_THREADS),
+        )?;
+        for (&v, &key) in rows[team..wide].iter().zip(&keys.of[team..]) {
+            p.place_one(v as usize, key, &mut rel)?;
+        }
+    } else if threads > 1 && wide >= PARALLEL_ROWS && max_label >= PARALLEL_LABELS {
         Pipeline::run(&mut p, &rows[..wide], &keys.of, threads.min(MAX_THREADS))?;
     } else {
         for (&v, &key) in rows[..wide].iter().zip(&keys.of) {
@@ -1264,6 +1278,291 @@ struct Stop<'a>(&'a AtomicBool);
 impl Drop for Stop<'_> {
     fn drop(&mut self) {
         self.0.store(true, Release);
+    }
+}
+
+/// Place the rows that the [`Team`] searches with it, rather than with the [`Pipeline`].
+const TEAM: bool = true;
+
+/// Rows of at least this many children are searched by the [`Team`].
+const TEAM_MIN: usize = 3;
+
+/// The row the [`Team`] searches, and where: the serial search's start and the floors it learns.
+struct Job<'a> {
+    labels: &'a [u16],
+    rel: Vec<(usize, u32)>,
+    e: usize,
+    first: bool,
+    pair: bool,
+}
+
+/// What one thread's blocks held: the lowest fit, first-child candidate and pair survivor, each
+/// `usize::MAX` for none. A cache line each, so that the threads do not write one line.
+#[repr(align(64))]
+struct Finds {
+    fit: AtomicUsize,
+    first: AtomicUsize,
+    pair: AtomicUsize,
+}
+
+/// Up to [`MAX_THREADS`] threads search one row together, against the one state: the base range
+/// from the serial search's start is cut into blocks of `CHUNK` words, block `m` from word
+/// `e / 64 + CHUNK m`, which the threads claim in order. Each block's search is the serial one
+/// from the block's first slot, and so finds the lowest fit at or above it (it may run past the
+/// block's end, never past a fit); the lowest of all the fits found is the serial search's, once
+/// every block below the lowest block that found one is searched — and a thread stops claiming
+/// only past that block. The floors are the lowest of the blocks' too. So the bases are the serial
+/// ones for any thread count and any schedule, and nothing is copied or validated.
+///
+/// The calling thread writes the state and the job only while no helper reads them: it opens a
+/// job by `epoch` (Release), closes it by `closed`, and waits for `active` to fall to 0. A helper
+/// counts itself in `active` before it checks that the job it saw is still open; with both sides
+/// `SeqCst`, either the helper sees it closed or the calling thread sees the helper.
+struct Team<'a> {
+    s: UnsafeCell<&'a mut State>,
+    job: UnsafeCell<Job<'a>>,
+    lim: Limits,
+    epoch: AtomicUsize,
+    closed: AtomicUsize,
+    active: AtomicUsize,
+    /// The next block to claim, and the lowest block a fit was found in.
+    next: AtomicUsize,
+    best: AtomicUsize,
+    quit: AtomicBool,
+    finds: Vec<Finds>,
+}
+
+// SAFETY: `s` and `job` are only written by the calling thread while no helper is in `active` for
+// an open job (`Team::search`), and only read by helpers that are; see the type's comment.
+unsafe impl Sync for Team<'_> {}
+
+impl<'a> Team<'a> {
+    /// Place `rows` in order, the team searching each, with `threads` threads, the calling one too.
+    #[inline(always)]
+    fn run(
+        p: &mut Placer<'a>,
+        rows: &[u32],
+        keys: &[Key],
+        threads: usize,
+    ) -> Result<(), IndexError> {
+        let t = p.t;
+        let team = Team {
+            s: UnsafeCell::new(&mut p.s),
+            job: UnsafeCell::new(Job {
+                labels: &[],
+                rel: Vec::new(),
+                e: 0,
+                first: false,
+                pair: false,
+            }),
+            lim: p.lim,
+            epoch: AtomicUsize::new(0),
+            closed: AtomicUsize::new(0),
+            active: AtomicUsize::new(0),
+            next: AtomicUsize::new(0),
+            best: AtomicUsize::new(usize::MAX),
+            quit: AtomicBool::new(false),
+            finds: (0..threads)
+                .map(|_| Finds {
+                    fit: AtomicUsize::new(usize::MAX),
+                    first: AtomicUsize::new(usize::MAX),
+                    pair: AtomicUsize::new(usize::MAX),
+                })
+                .collect(),
+        };
+        let base = &mut p.base;
+        #[cfg(target_arch = "x86_64")]
+        let avx2 = std::is_x86_feature_detected!("avx2");
+        std::thread::scope(|scope| {
+            let _quit = Stop(&team.quit);
+            for slot in 1..threads {
+                let team = &team;
+                scope.spawn(move || {
+                    #[cfg(target_arch = "x86_64")]
+                    if avx2 {
+                        // SAFETY: the CPU has AVX2.
+                        return unsafe { team.help_avx2(slot) };
+                    }
+                    team.help(slot);
+                });
+            }
+            #[cfg(target_arch = "x86_64")]
+            if avx2 {
+                // SAFETY: the CPU has AVX2.
+                return unsafe { team.place_all_avx2(t, rows, keys, base) };
+            }
+            team.place_all(t, rows, keys, base)
+        })
+    }
+
+    /// [`Self::help`] with AVX2.
+    ///
+    /// # Safety
+    /// The CPU must have AVX2.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn help_avx2(&self, slot: usize) {
+        self.help(slot);
+    }
+
+    /// [`Self::place_all`] with AVX2.
+    ///
+    /// # Safety
+    /// The CPU must have AVX2.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn place_all_avx2(
+        &self,
+        t: &'a Trie,
+        rows: &[u32],
+        keys: &[Key],
+        base: &mut [u32],
+    ) -> Result<(), IndexError> {
+        self.place_all(t, rows, keys, base)
+    }
+
+    /// A helper: search every job opened, until told to quit.
+    #[inline(always)]
+    fn help(&self, slot: usize) {
+        let mut seen = 0;
+        let mut idle = 0u32;
+        while !self.quit.load(Acquire) {
+            let e = self.epoch.load(Acquire);
+            if e == seen {
+                idle = idle.saturating_add(1);
+                if idle < 1 << 12 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
+                continue;
+            }
+            seen = e;
+            idle = 0;
+            self.active.fetch_add(1, SeqCst);
+            if self.closed.load(SeqCst) < seen {
+                self.work(slot);
+            }
+            self.active.fetch_sub(1, Release);
+        }
+    }
+
+    /// Search blocks of the open job until none is left below the lowest fit found.
+    #[inline(always)]
+    fn work(&self, slot: usize) {
+        // SAFETY: the job is open and this thread counts in `active`, or is the calling thread
+        // between opening and closing it: nothing writes the state or the job.
+        let (s, job) = unsafe { (&**self.s.get(), &*self.job.get()) };
+        let c0 = usize::from(job.labels[0]);
+        let w_e = job.e / 64;
+        let (mut fit, mut first, mut pair) = (usize::MAX, usize::MAX, usize::MAX);
+        loop {
+            let m = self.next.fetch_add(1, Relaxed);
+            if m > self.best.load(Relaxed) {
+                break;
+            }
+            let w = w_e + CHUNK * m;
+            if w > self.lim.last_word {
+                break;
+            }
+            let e = if m == 0 { job.e } else { 64 * w };
+            let q = Bounds {
+                origin: e,
+                reach: 0,
+                wide: false,
+                last_word: (w + CHUNK - 1).min(self.lim.last_word),
+                first: job.first && first == usize::MAX,
+                pair: job.pair && pair == usize::MAX,
+                jump: true,
+            };
+            let f = s.o.search::<1>(c0, &job.rel, e, &q);
+            if let Some(x) = f.first {
+                first = first.min(x);
+            }
+            if let Some(x) = f.pair {
+                pair = pair.min(x);
+            }
+            if let End::Fit(x) = f.end {
+                fit = fit.min(x);
+                self.best.fetch_min(m, Relaxed);
+            }
+        }
+        let out = &self.finds[slot];
+        out.fit.store(fit, Relaxed);
+        out.first.store(first, Relaxed);
+        out.pair.store(pair, Relaxed);
+    }
+
+    /// The calling thread: every row in order, the team searching those it may.
+    #[inline(always)]
+    fn place_all(
+        &self,
+        t: &'a Trie,
+        rows: &[u32],
+        keys: &[Key],
+        base: &mut [u32],
+    ) -> Result<(), IndexError> {
+        let lim = self.lim;
+        for (&v, &key) in rows.iter().zip(keys) {
+            let labels = &t.label[t.kids(v as usize)];
+            let (at, first, pair) = self.search(labels, key, lim)?;
+            // SAFETY: no job is open and no helper is in `active`: this thread alone has the state.
+            let s = unsafe { &mut **self.s.get() };
+            base[v as usize] = s.commit(labels, key, at, first, pair, lim.max_label)? as u32;
+        }
+        Ok(())
+    }
+
+    /// The serial search's answer for the row of `labels`, by the team where the search cannot
+    /// reach the cap (whose jump the blocks do not model), by this thread alone elsewhere.
+    #[inline(always)]
+    fn search(
+        &self,
+        labels: &'a [u16],
+        key: Key,
+        lim: Limits,
+    ) -> Result<(usize, Option<usize>, Option<usize>), IndexError> {
+        // SAFETY: no job is open and no helper is in `active`.
+        let (s, job) = unsafe { (&mut **self.s.get(), &mut *self.job.get()) };
+        relative(labels, &mut job.rel);
+        s.lo = s.lowest_free();
+        let st = s.start(labels, key, s.lo, lim);
+        if st.reach > st.e + 64 * SEARCH_CAP {
+            return s.search_row(labels, key, &job.rel, lim);
+        }
+        job.labels = labels;
+        job.e = st.e;
+        job.first = st.first;
+        job.pair = st.pair;
+        self.next.store(0, Relaxed);
+        self.best.store(usize::MAX, Relaxed);
+        for f in &self.finds {
+            f.fit.store(usize::MAX, Relaxed);
+            f.first.store(usize::MAX, Relaxed);
+            f.pair.store(usize::MAX, Relaxed);
+        }
+        let epoch = self.epoch.fetch_add(1, Release) + 1;
+        self.work(0);
+        self.closed.store(epoch, SeqCst);
+        while self.active.load(SeqCst) != 0 {
+            std::hint::spin_loop();
+        }
+        let low = |pick: fn(&Finds) -> &AtomicUsize| {
+            self.finds
+                .iter()
+                .map(|f| pick(f).load(Relaxed))
+                .min()
+                .unwrap_or(usize::MAX)
+        };
+        let (fit, first, pair) = (low(|f| &f.fit), low(|f| &f.first), low(|f| &f.pair));
+        // SAFETY: the job is closed and no helper is in `active`.
+        let (s, job) = unsafe { (&mut **self.s.get(), &*self.job.get()) };
+        if fit == usize::MAX {
+            // No fit below the last word a base can use: the serial search's own error.
+            return s.search_row(labels, key, &job.rel, lim);
+        }
+        let some = |x: usize| (x != usize::MAX).then_some(x);
+        Ok((fit, some(first), some(pair)))
     }
 }
 
