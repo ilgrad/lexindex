@@ -789,7 +789,8 @@ impl State {
             .search::<1>(usize::from(labels[0]), rel, st.e, &st.bounds(lim, true));
         match f.end {
             End::Fit(s) => Ok((s, f.first, f.pair)),
-            End::Capped | End::Full => Err(too_many()),
+            End::Full => Err(too_many()),
+            End::Capped => unreachable!("a search that jumps at the cap never stops at it"),
         }
     }
 
