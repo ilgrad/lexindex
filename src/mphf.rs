@@ -1579,6 +1579,18 @@ const WHOLE_KEYS: usize = 1 << 22;
 #[cfg(test)]
 const WHOLE_KEYS: usize = 1 << 20;
 
+/// Most bytes the second copy of a group may take, which is what copying a group ahead costs
+/// over copying it when reached: two bytes a key whatever the size, 21 MB at ten million keys on
+/// eight threads (a peak of 70 MB against 49), 200 MB at a hundred million. Past this, at about
+/// 33 M keys, a build keeps one copy and the peak it had; a hundred million keys build faster than
+/// PHastR's eight threads without the copy, and a billion would carry two gigabytes of it. The
+/// dictionary trainers' budget is the same size. Tests take a smaller one, so that a level they
+/// can afford copies ahead and a larger one does not.
+#[cfg(not(test))]
+const AHEAD_BYTES: usize = 64 << 20;
+#[cfg(test)]
+const AHEAD_BYTES: usize = 6 << 20;
+
 /// A first level's keys in any order, copied out a group of chunks at a time — the groups runs of
 /// chunks over equal shares of the buckets — so that no more than a group's share of the keys is
 /// copied at once — two groups' with more than one thread, see `ahead` — beside a quarter of a byte
@@ -1607,7 +1619,8 @@ struct Grouped<'a> {
     /// group's first chunk copies the next group, into the other of two copies, before it sorts
     /// its own chunk — so a claim waits on no copy. Copied when reached, as with one thread, every
     /// thread that finished a chunk during a copy waited for it, and they finish together. One
-    /// thread has nobody to keep waiting, and one copy is a group's less memory.
+    /// thread has nobody to keep waiting, and one copy is a group's less memory — as is a group
+    /// past [`AHEAD_BYTES`]. Either way the table is the same.
     ahead: bool,
     /// The largest group's keys: the length of a copy.
     largest: usize,
@@ -1692,7 +1705,9 @@ impl<'a> Grouped<'a> {
             counts,
             group_of,
             firsts,
-            ahead: threads > 1 && groups > 1,
+            ahead: threads > 1
+                && groups > 1
+                && largest.saturating_mul(std::mem::size_of::<u64>()) <= AHEAD_BYTES,
             largest,
             keys: Default::default(),
             handout: Mutex::new(Handout {
@@ -4742,11 +4757,12 @@ mod tests {
     }
 
     /// Sorted input is the fast path; unsorted input must build the same table — below the
-    /// tail's size, on a level cut into equal chunks and on one of whole chunks and pieces, on one
-    /// thread and on several, since the shards decide the order inside a bucket.
+    /// tail's size, on a level cut into equal chunks and on one of whole chunks and pieces, in
+    /// groups copied ahead and in groups past the budget for that, on one thread and on several,
+    /// since the shards decide the order inside a bucket.
     #[test]
     fn unsorted_input_builds_the_same_table() {
-        for n in [200usize, 10_000, 1_300_000] {
+        for n in [200usize, 10_000, 1_300_000, 2_600_000] {
             let hs = hashes(n);
             let mut shuffled = hs.clone();
             let mut r = 0x9E37_79B9_7F4A_7C15u64;
@@ -4760,6 +4776,30 @@ mod tests {
                 assert!(
                     sorted == b,
                     "n = {n}, {threads} threads: the order changed the table"
+                );
+            }
+        }
+    }
+
+    /// A group is copied ahead only on more than one thread and while its second copy fits
+    /// [`AHEAD_BYTES`]; `unsorted_input_builds_the_same_table` holds both to the sorted table.
+    #[test]
+    fn a_group_past_the_budget_is_copied_when_reached() {
+        for (n, under) in [(1_300_000usize, true), (2_600_000, false)] {
+            let hs = hashes(n);
+            let buckets = Level::shape(n as u64, Geometry::Mph3).buckets;
+            let starts = chunk_starts(buckets, false);
+            for threads in [1, 3] {
+                let Feed::Grouped(g) = Feed::new(Source::Unsorted(&hs), &starts, buckets, threads)
+                else {
+                    panic!("n = {n}: keys in any order are grouped");
+                };
+                assert!(g.firsts.len() > 2, "n = {n}: one group");
+                assert_eq!(
+                    g.ahead,
+                    under && threads > 1,
+                    "n = {n}, {threads} threads: largest group {} keys",
+                    g.largest
                 );
             }
         }
