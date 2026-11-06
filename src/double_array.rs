@@ -2774,6 +2774,56 @@ mod tests {
         }
     }
 
+    /// `validate` against a helper's search in a snapshot up to 15 rows old answers what the
+    /// serial search does now, or nothing: by a fit the helper listed, and by the search resumed
+    /// past its round.
+    #[test]
+    fn validate_answers_as_the_serial_search_from_an_older_state() {
+        let (t, max_label) = wide_trie();
+        let mut rows: Vec<u32> = (1..t.label.len() as u32)
+            .filter(|&v| t.kids(v as usize).len() > 1)
+            .collect();
+        rows.sort_by_key(|&v| std::cmp::Reverse(t.kids(v as usize).len()));
+        let singles = (1..t.label.len()).filter(|&v| t.kids(v).len() == 1).count();
+        let lim = Limits {
+            span: WINDOW.max(4 * max_label),
+            last_word: (MAX_SLOTS - max_label) / 64,
+            max_label,
+        };
+        let keys = Keys::new(&t, &rows);
+        let mut s = State::new(&t, max_label, &keys, singles);
+        let mut old = s.clone();
+        let mut rel = Vec::new();
+        let (mut listed, mut resumed, mut refused) = (0, 0, 0);
+        for (j, (&v, &key)) in rows.iter().zip(&keys.of).enumerate() {
+            if j % 16 == 0 {
+                old = s.clone();
+            }
+            let labels = &t.label[t.kids(v as usize)];
+            relative(labels, &mut rel);
+            let (es, f) = old.speculate(labels, key, &rel, lim);
+            let got = s.validate(labels, key, &rel, lim, es, f);
+            let want = s.search_row(labels, key, &rel, lim).unwrap();
+            match got {
+                None => refused += 1,
+                Some(got) => {
+                    assert_eq!(got, want, "row {j}");
+                    if f.fits[..f.n].contains(&got.0) {
+                        listed += 1;
+                    } else {
+                        resumed += 1;
+                    }
+                }
+            }
+            s.commit(labels, key, want.0, want.1, want.2, max_label)
+                .unwrap();
+        }
+        assert!(
+            listed > 0 && resumed > 0,
+            "{listed} listed, {resumed} resumed, {refused} refused"
+        );
+    }
+
     #[test]
     fn a_wide_row_searches_no_further_than_the_window_once_it_applies() {
         // 2^17 strings of 4 to 12 characters out of 3 000: the exact lowest fit searched 75 rounds
