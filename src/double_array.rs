@@ -989,7 +989,7 @@ fn place(t: &Trie, max_label: usize, threads: usize) -> Result<Vec<u32>, IndexEr
         // SAFETY: the CPU has AVX2.
         return unsafe { place_avx2(t, max_label, threads) };
     }
-    place_with(t, max_label, threads)
+    place_with(t, max_label, threads, false, TEAM)
 }
 
 /// [`place`], its chunk tests four words an instruction rather than two.
@@ -999,12 +999,20 @@ fn place(t: &Trie, max_label: usize, threads: usize) -> Result<Vec<u32>, IndexEr
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn place_avx2(t: &Trie, max_label: usize, threads: usize) -> Result<Vec<u32>, IndexError> {
-    place_with(t, max_label, threads)
+    place_with(t, max_label, threads, true, TEAM)
 }
 
-/// Inlined into each entry point, so that each compiles it for its own instruction set.
+/// Inlined into each entry point, so that each compiles it for its own instruction set. `avx2`
+/// picks the build every thread a parallel placement starts enters — the AVX2 one only where the
+/// CPU has it — and `team` the [`Team`] over the [`Pipeline`]: the tests run each of the four.
 #[inline(always)]
-fn place_with(t: &Trie, max_label: usize, threads: usize) -> Result<Vec<u32>, IndexError> {
+fn place_with(
+    t: &Trie,
+    max_label: usize,
+    threads: usize,
+    avx2: bool,
+    team: bool,
+) -> Result<Vec<u32>, IndexError> {
     let mut rows: Vec<u32> = (1..t.label.len() as u32)
         .filter(|&v| !t.kids(v as usize).is_empty())
         .collect();
@@ -1023,7 +1031,7 @@ fn place_with(t: &Trie, max_label: usize, threads: usize) -> Result<Vec<u32>, In
         base: vec![0; t.label.len()],
     };
     let mut rel = Vec::new();
-    if TEAM && threads > 1 && wide >= PARALLEL_ROWS && max_label >= PARALLEL_LABELS {
+    if team && threads > 1 && wide >= PARALLEL_ROWS && max_label >= PARALLEL_LABELS {
         // The team searches the rows of `TEAM_MIN` children or more; the narrower ones are a round
         // or two each, shorter than waking it.
         let team = rows.partition_point(|&v| t.kids(v as usize).len() >= TEAM_MIN);
@@ -1032,12 +1040,19 @@ fn place_with(t: &Trie, max_label: usize, threads: usize) -> Result<Vec<u32>, In
             &rows[..team],
             &keys.of[..team],
             threads.min(MAX_THREADS),
+            avx2,
         )?;
         for (&v, &key) in rows[team..wide].iter().zip(&keys.of[team..]) {
             p.place_one(v as usize, key, &mut rel)?;
         }
     } else if threads > 1 && wide >= PARALLEL_ROWS && max_label >= PARALLEL_LABELS {
-        Pipeline::run(&mut p, &rows[..wide], &keys.of, threads.min(MAX_THREADS))?;
+        Pipeline::run(
+            &mut p,
+            &rows[..wide],
+            &keys.of,
+            threads.min(MAX_THREADS),
+            avx2,
+        )?;
     } else {
         for (&v, &key) in rows[..wide].iter().zip(&keys.of) {
             p.place_one(v as usize, key, &mut rel)?;
@@ -1086,13 +1101,15 @@ const AHEAD: usize = 2;
 const PATIENCE: std::time::Duration = std::time::Duration::from_micros(500);
 
 impl<'a> Pipeline<'a> {
-    /// Place `rows`, of two or more children each, with `threads` threads, the calling one too.
+    /// Place `rows`, of two or more children each, with `threads` threads, the calling one too,
+    /// each in the AVX2 build if `avx2` and the CPU has it.
     #[inline(always)]
     fn run(
         p: &mut Placer<'a>,
         rows: &'a [u32],
         keys: &'a [Key],
         threads: usize,
+        avx2: bool,
     ) -> Result<(), IndexError> {
         let snap = || RwLock::new(p.s.clone());
         let pl = Pipeline {
@@ -1108,9 +1125,11 @@ impl<'a> Pipeline<'a> {
             found: rows.iter().map(|_| Mutex::new(None)).collect(),
         };
         // A closure is compiled for the baseline even inside an AVX2 function: each thread enters
-        // its own AVX2 build.
+        // the build the caller picked, AVX2 only where the CPU has it.
         #[cfg(target_arch = "x86_64")]
-        let avx2 = std::is_x86_feature_detected!("avx2");
+        let avx2 = avx2 && std::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = avx2;
         std::thread::scope(|scope| {
             for _ in 1..threads {
                 scope.spawn(|| {
@@ -1338,13 +1357,15 @@ struct Team<'a> {
 unsafe impl Sync for Team<'_> {}
 
 impl<'a> Team<'a> {
-    /// Place `rows` in order, the team searching each, with `threads` threads, the calling one too.
+    /// Place `rows` in order, the team searching each, with `threads` threads, the calling one too,
+    /// each in the AVX2 build if `avx2` and the CPU has it.
     #[inline(always)]
     fn run(
         p: &mut Placer<'a>,
         rows: &[u32],
         keys: &[Key],
         threads: usize,
+        avx2: bool,
     ) -> Result<(), IndexError> {
         let t = p.t;
         let team = Team {
@@ -1372,8 +1393,11 @@ impl<'a> Team<'a> {
                 .collect(),
         };
         let base = &mut p.base;
+        // As in `Pipeline::run`: each thread enters the caller's build, AVX2 only where it can.
         #[cfg(target_arch = "x86_64")]
-        let avx2 = std::is_x86_feature_detected!("avx2");
+        let avx2 = avx2 && std::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = avx2;
         std::thread::scope(|scope| {
             let _quit = Stop(&team.quit);
             for slot in 1..threads {
@@ -2460,13 +2484,12 @@ mod tests {
         check(&keys(), &[long]);
     }
 
-    /// `place` takes the AVX2 copy where the CPU has one; the baseline copy places every row alike,
-    /// and so does every thread count.
-    #[test]
-    fn every_instruction_set_and_thread_count_places_alike() {
-        // Keys of one to four characters drawn from 2 048, skewed, so that rows run from one child
-        // to hundreds; and keys of three under 4 096 two-character prefixes, so that there are
-        // rows of a few children enough for the placement to run in parallel.
+    /// A trie wide enough to be placed in parallel, and its alphabet's size.
+    ///
+    /// Keys of one to four characters drawn from 2 048, skewed, so that rows run from one child to
+    /// hundreds; and keys of three under 4 096 two-character prefixes, so that there are rows of a
+    /// few children enough for the placement to run in parallel.
+    fn wide_trie() -> (Trie, usize) {
         let mut x = 0x9E37_79B9_7F4A_7C15u64;
         let mut next = move || {
             x ^= x << 13;
@@ -2504,22 +2527,34 @@ mod tests {
         }
         starts.push(labels.len());
         let t = Trie::build(&labels, &starts, 0);
-        let want = place_with(&t, chars.len(), 1).unwrap();
-        assert_eq!(place(&t, chars.len(), 1).unwrap(), want);
         let wide = (1..t.label.len()).filter(|&v| t.kids(v).len() > 1).count();
         assert!(wide >= PARALLEL_ROWS, "{wide} wide rows");
         assert!(chars.len() >= PARALLEL_LABELS, "{} labels", chars.len());
+        (t, chars.len())
+    }
+
+    /// `place` takes the AVX2 copy where the CPU has one; the baseline copy places every row alike,
+    /// and so does every thread count, by the team and by the pipeline, in either copy.
+    #[test]
+    fn every_instruction_set_and_thread_count_places_alike() {
+        let (t, max_label) = wide_trie();
+        let want = place_with(&t, max_label, 1, false, TEAM).unwrap();
+        assert_eq!(place(&t, max_label, 1).unwrap(), want);
         for threads in [2, 3, 8] {
             assert_eq!(
-                place(&t, chars.len(), threads).unwrap(),
+                place(&t, max_label, threads).unwrap(),
                 want,
                 "{threads} threads"
             );
-            assert_eq!(
-                place_with(&t, chars.len(), threads).unwrap(),
-                want,
-                "{threads} threads"
-            );
+            for team in [true, false] {
+                for avx2 in [false, true] {
+                    assert_eq!(
+                        place_with(&t, max_label, threads, avx2, team).unwrap(),
+                        want,
+                        "{threads} threads, team {team}, AVX2 {avx2}"
+                    );
+                }
+            }
         }
     }
 
