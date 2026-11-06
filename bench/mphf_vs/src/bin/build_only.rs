@@ -24,6 +24,15 @@ fn fnv(bytes: &[u8]) -> u64 {
     })
 }
 
+fn status_kb(field: &str) -> f64 {
+    let status = std::fs::read_to_string("/proc/self/status").expect("/proc/self/status");
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix(field))
+        .and_then(|v| v.trim().trim_end_matches(" kB").parse().ok())
+        .expect("a VmRSS/VmHWM line")
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let which = args.get(1).map_or("mph3", String::as_str).to_owned();
@@ -35,11 +44,16 @@ fn main() {
         "mph3" => {
             let mut last = None;
             for _ in 0..reps {
+                // The construction peak as `mphf_vs` takes it: the high-water mark over the build
+                // above what the process held before it.
+                std::fs::write("/proc/self/clear_refs", "5\n").expect("/proc/self/clear_refs");
+                let before = status_kb("VmRSS:");
                 let t = Instant::now();
                 let m = Mphf::build_with_threads(&keys, threads).expect("build");
                 eprintln!(
-                    "mph3 n {n} threads {threads}: {:.1} ns/key (unquiet)",
-                    t.elapsed().as_secs_f64() * 1e9 / n as f64
+                    "mph3 n {n} threads {threads}: {:.1} ns/key (unquiet), peak {:.1} MB",
+                    t.elapsed().as_secs_f64() * 1e9 / n as f64,
+                    (status_kb("VmHWM:") - before) / 1024.0
                 );
                 last = Some(m);
             }

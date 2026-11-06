@@ -1568,12 +1568,12 @@ impl ChunkOf {
 /// Groups of chunks a first level over keys in any order copies its keys in, one at a time.
 const GROUPS: u64 = 4;
 
-/// Most keys a first level over keys in any order copies in one group: 32 MiB of copy. A group
-/// after the first is copied by the thread that claims its first chunk, holding the claim, once
-/// the threads still sorting the group before are done — so every later group puts a sort and a
-/// copy in series in front of the chunks it holds, and at a million keys, eight pieces in groups
-/// of 3 / 2 / 2 / 1, the last piece started three such steps behind the first. Tests take a
-/// smaller one, so that the groups' path is still exercised over a level they can afford.
+/// Most keys a first level over keys in any order copies in one group: 32 MiB of copy. Every group
+/// is a pass that reads most of the keys' lines to take its share of them, and a group after the
+/// first waits for the sorts out of the copy it reuses: at a million keys, eight pieces in groups
+/// of 3 / 2 / 2 / 1 on eight threads, the last piece started three sorts and copies behind the
+/// first. Tests take a smaller one, so that the groups' path is still exercised over a level they
+/// can afford.
 #[cfg(not(test))]
 const WHOLE_KEYS: usize = 1 << 22;
 #[cfg(test)]
@@ -1581,10 +1581,11 @@ const WHOLE_KEYS: usize = 1 << 20;
 
 /// A first level's keys in any order, copied out a group of chunks at a time — the groups runs of
 /// chunks over equal shares of the buckets — so that no more than a group's share of the keys is
-/// copied at once, beside a quarter of a byte a key that names each key's group. Each of `threads`
-/// shards of the keys marks its keys' groups and counts them by chunk once; a group is copied when
-/// its first chunk is claimed, every shard writing its keys of the group into its own range of
-/// each chunk's, shard after shard, so that a chunk holds its keys in the order they came. A
+/// copied at once — two groups' with more than one thread, see `ahead` — beside a quarter of a byte
+/// a key that names each key's group. Each of `threads` shards of the keys marks its keys' groups
+/// and counts them by chunk once; a group is copied when its first chunk is claimed, or the one
+/// before it is, every shard writing its keys of the group into its own range of each chunk's,
+/// shard after shard, so that a chunk holds its keys in the order they came. A
 /// chunk's keys are grouped by bucket as they are handed out, by [`sort_chunk`] on the thread that
 /// places them: a counting sort of a few MiB about to be read, a third of what putting the keys
 /// of every 2^16 buckets in order by the buckets' two low bytes cost over the whole level first.
@@ -1602,19 +1603,30 @@ struct Grouped<'a> {
     group_of: Vec<u8>,
     /// The first chunk of each group, and the end of the last.
     firsts: Vec<usize>,
-    claim: Mutex<Claim>,
-    /// The keys of the group being handed out, by chunk. The thread that copies the next group in
-    /// holds the claim, so no chunk is handed out meanwhile, and waits for the threads still
-    /// grouping a chunk of this one.
-    keys: std::sync::RwLock<Pages<u64>>,
+    /// Whether a group is copied a group ahead: with more than one thread, the claimer of a
+    /// group's first chunk copies the next group, into the other of two copies, before it sorts
+    /// its own chunk — so a claim waits on no copy. Copied when reached, as with one thread, every
+    /// thread that finished a chunk during a copy waited for it, and they finish together. One
+    /// thread has nobody to keep waiting, and one copy is a group's less memory.
+    ahead: bool,
+    /// The largest group's keys: the length of a copy.
+    largest: usize,
+    /// The keys of the groups in flight, by chunk: group `g` in copy `g % 2` when `ahead`, else in
+    /// copy 0. A copy is written once every chunk of the group it held is sorted out of it.
+    keys: [std::sync::RwLock<Pages<u64>>; 2],
+    handout: Mutex<Handout>,
+    /// Signalled when a group is copied and when a group's last chunk is sorted out of its copy.
+    moved: std::sync::Condvar,
 }
 
-struct Claim {
-    /// The group in the copy, and the chunk to hand out next.
-    group: usize,
+struct Handout {
+    /// The chunk to hand out next.
     next: usize,
-    /// Where each chunk of the group begins in the copy, and where its last one's end.
-    bounds: Vec<usize>,
+    /// Each group's chunks in its copy once it is copied: where each begins, and where the last
+    /// one ends.
+    copied: Vec<Option<Vec<usize>>>,
+    /// Each group's chunks not yet sorted out of its copy.
+    unsorted: Vec<usize>,
 }
 
 impl<'a> Grouped<'a> {
@@ -1626,7 +1638,7 @@ impl<'a> Grouped<'a> {
             .iter()
             .map(|&s| (u128::from(s) * u128::from(groups) / u128::from(buckets)) as u8)
             .collect();
-        let firsts = (0..=groups as usize)
+        let firsts: Vec<usize> = (0..=groups as usize)
             .map(|g| group_of.partition_point(|&x| usize::from(x) < g))
             .collect();
         let per = hs
@@ -1639,7 +1651,7 @@ impl<'a> Grouped<'a> {
         } else {
             0
         });
-        let counts = std::thread::scope(|scope| {
+        let counts: Vec<Vec<u32>> = std::thread::scope(|scope| {
             let mut words = ids.chunks_mut(per / 32);
             let markers: Vec<_> = hs
                 .chunks(per)
@@ -1658,6 +1670,19 @@ impl<'a> Grouped<'a> {
         // SAFETY: the shards' words tile `ids` — a shard of `per` keys, `per / 32` words — and
         // each shard wrote each of its words once, when there are groups; else there are none.
         let ids = unsafe { ids.assume_init() };
+        let groups = groups as usize;
+        let size = |g: usize| -> usize {
+            (firsts[g]..firsts[g + 1])
+                .map(|c| {
+                    counts
+                        .iter()
+                        .map(|n: &Vec<u32>| n[c] as usize)
+                        .sum::<usize>()
+                })
+                .sum()
+        };
+        let largest = (0..groups).map(size).max().unwrap_or(0);
+        let unsorted = (0..groups).map(|g| firsts[g + 1] - firsts[g]).collect();
         let mut grouped = Self {
             hs,
             buckets,
@@ -1667,21 +1692,27 @@ impl<'a> Grouped<'a> {
             counts,
             group_of,
             firsts,
-            claim: Mutex::new(Claim {
-                group: 0,
+            ahead: threads > 1 && groups > 1,
+            largest,
+            keys: Default::default(),
+            handout: Mutex::new(Handout {
                 next: 0,
-                bounds: Vec::new(),
+                copied: vec![None; groups],
+                unsorted,
             }),
-            keys: std::sync::RwLock::new(Pages::default()),
+            moved: std::sync::Condvar::new(),
         };
-        let size = |g: usize| -> usize {
-            (grouped.firsts[g]..grouped.firsts[g + 1])
-                .map(|c| grouped.counts.iter().map(|n| n[c] as usize).sum::<usize>())
-                .sum()
-        };
-        let largest = (0..groups as usize).map(size).max().unwrap_or(0);
-        let mut keys = Pages::<MaybeUninit<u64>>::unwritten(largest);
-        let bounds = grouped.copy_group(0, &mut keys, MaybeUninit::new);
+        let (keys, bounds) = grouped.first_copy(0);
+        grouped.keys[0] = std::sync::RwLock::new(keys);
+        grouped.handout.get_mut().expect("not yet shared").copied[0] = Some(bounds);
+        phase("group copy");
+        grouped
+    }
+
+    /// Group `g` copied into a copy of its own, and where its chunks begin in it.
+    fn first_copy(&self, g: usize) -> (Pages<u64>, Vec<usize>) {
+        let mut keys = Pages::<MaybeUninit<u64>>::unwritten(self.largest);
+        let bounds = self.copy_group(g, &mut keys, MaybeUninit::new);
         let copied = bounds.last().copied().unwrap_or(0);
         for v in &mut keys[copied..] {
             v.write(0);
@@ -1690,10 +1721,41 @@ impl<'a> Grouped<'a> {
         // its shard's count of keys in its chunk, and each shard wrote each of its keys of the
         // group into the next value of its chunk's range — the chunk the count gave it — so each
         // was written once; the rest were written just now.
-        grouped.keys = std::sync::RwLock::new(unsafe { keys.assume_init() });
-        grouped.claim.get_mut().expect("not yet shared").bounds = bounds;
-        phase("group copy");
-        grouped
+        (unsafe { keys.assume_init() }, bounds)
+    }
+
+    /// The copy group `g` is handed out of.
+    fn slot(&self, g: usize) -> usize {
+        if self.ahead { g % 2 } else { 0 }
+    }
+
+    /// Copies group `g` in, once every chunk of the group its copy held is sorted out of it, and
+    /// tells the threads waiting for it.
+    fn copy(&self, g: usize) {
+        let held = if self.ahead {
+            g.checked_sub(2)
+        } else {
+            g.checked_sub(1)
+        };
+        if let Some(h) = held {
+            let mut handout = self.handout.lock().expect("a chunk placer panicked");
+            while handout.unsorted[h] > 0 {
+                handout = self.moved.wait(handout).expect("a chunk placer panicked");
+            }
+        }
+        let mut keys = self.keys[self.slot(g)]
+            .write()
+            .expect("a chunk placer panicked");
+        let bounds = if keys.len() < self.largest {
+            let (fresh, bounds) = self.first_copy(g);
+            *keys = fresh;
+            bounds
+        } else {
+            self.copy_group(g, &mut keys, |h| h)
+        };
+        drop(keys);
+        self.handout.lock().expect("a chunk placer panicked").copied[g] = Some(bounds);
+        self.moved.notify_all();
     }
 
     /// Copies group `g`'s keys into `out` by chunk, and returns where each of its chunks' begin
@@ -1761,37 +1823,62 @@ impl<'a> Grouped<'a> {
         buf: &'b mut Vec<u64>,
         start: &mut [u32],
     ) -> Option<(usize, &'b [u64])> {
-        let (k, keys, range) = {
-            let mut claim = self.claim.lock().expect("a chunk placer panicked");
-            let k = claim.next;
+        let k = {
+            let mut handout = self.handout.lock().expect("a chunk placer panicked");
+            let k = handout.next;
             if k == starts.len() {
                 return None;
             }
-            let g = usize::from(self.group_of[k]);
-            if claim.group != g {
-                let mut keys = self.keys.write().expect("a chunk placer panicked");
-                claim.bounds = self.copy_group(g, &mut keys, |h| h);
-                claim.group = g;
-            }
-            claim.next += 1;
-            let at = k - self.firsts[g];
-            let range = claim.bounds[at]..claim.bounds[at + 1];
-            (k, self.keys.read().expect("a chunk placer panicked"), range)
+            handout.next += 1;
+            k
         };
-        let chunk = &keys[range];
-        if buf.len() < chunk.len() {
-            buf.resize(chunk.len(), 0);
+        let g = usize::from(self.group_of[k]);
+        if k == self.firsts[g] {
+            let next = if self.ahead { g + 1 } else { g };
+            if next > 0 && next < self.groups() {
+                self.copy(next);
+            }
         }
-        let grouped = &mut buf[..chunk.len()];
+        let range = {
+            let mut handout = self.handout.lock().expect("a chunk placer panicked");
+            loop {
+                if let Some(bounds) = &handout.copied[g] {
+                    let at = k - self.firsts[g];
+                    break bounds[at]..bounds[at + 1];
+                }
+                handout = self.moved.wait(handout).expect("a chunk placer panicked");
+            }
+        };
+        let len = range.len();
+        if buf.len() < len {
+            buf.resize(len, 0);
+        }
         let in_chunk = starts.get(k + 1).copied().unwrap_or(self.buckets) - starts[k];
-        sort_chunk(
-            chunk,
-            self.buckets,
-            starts[k],
-            &mut start[..in_chunk as usize + 2],
-            grouped,
-        );
-        Some((k, grouped))
+        {
+            let keys = self.keys[self.slot(g)]
+                .read()
+                .expect("a chunk placer panicked");
+            sort_chunk(
+                &keys[range],
+                self.buckets,
+                starts[k],
+                &mut start[..in_chunk as usize + 2],
+                &mut buf[..len],
+            );
+        }
+        let mut handout = self.handout.lock().expect("a chunk placer panicked");
+        handout.unsorted[g] -= 1;
+        if handout.unsorted[g] == 0 {
+            self.moved.notify_all();
+        }
+        drop(handout);
+        let buf: &'b Vec<u64> = buf;
+        Some((k, &buf[..len]))
+    }
+
+    /// Groups the level is copied in.
+    fn groups(&self) -> usize {
+        self.firsts.len() - 1
     }
 
     /// The most keys a chunk holds.
@@ -1908,7 +1995,7 @@ enum Feed<'a> {
         next: AtomicUsize,
     },
     Stream(std::sync::Mutex<Cutter<'a>>),
-    Grouped(Grouped<'a>),
+    Grouped(Box<Grouped<'a>>),
 }
 
 struct Cutter<'a> {
@@ -1937,7 +2024,9 @@ impl<'a> Feed<'a> {
                 next: 0,
                 fed: 0,
             })),
-            Source::Unsorted(hs) => Feed::Grouped(Grouped::new(hs, buckets, starts, threads)),
+            Source::Unsorted(hs) => {
+                Feed::Grouped(Box::new(Grouped::new(hs, buckets, starts, threads)))
+            }
         }
     }
 
