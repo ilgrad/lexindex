@@ -449,33 +449,24 @@ impl Map {
 
     /// The values below `n` no key landed on, in order: a word of every plane at a time, their
     /// zero bits merged in bit order. Yielded as found, so that the list never exists.
-    fn holes(&self, n: u64) -> impl Iterator<Item = u64> + '_ {
-        let planes = 1usize << self.shift;
+    fn holes(&self, n: u64) -> Holes<'_> {
+        assert!(self.shift <= 4, "a map has at most 16 planes");
         let words = if n == 0 {
             0
         } else {
             (((n - 1) >> self.shift) / 64 + 1) as usize
         };
-        (0..words).flat_map(move |w| {
-            let mut free = 0u64;
-            for p in 0..planes {
-                free |= !self.words[p * self.plane + w];
-            }
-            std::iter::from_fn(move || {
-                (free != 0).then(|| {
-                    let j = free.trailing_zeros();
-                    free &= free - 1;
-                    j
-                })
-            })
-            .flat_map(move |j| {
-                let i = (w as u64 * 64 + u64::from(j)) << self.shift;
-                (0..planes).filter_map(move |p| {
-                    let v = i | p as u64;
-                    (v < n && self.words[p * self.plane + w] >> j & 1 == 0).then_some(v)
-                })
-            })
-        })
+        Holes {
+            map: self,
+            n,
+            words,
+            next: 0,
+            w: 0,
+            inv: [0; 16],
+            free: 0,
+            j: 0,
+            here: 0,
+        }
     }
 
     /// OR `other` into this map, plane by plane, `other`'s first word at word `at` of each plane
@@ -492,6 +483,55 @@ impl Map {
             let src = &other.words[p * other.plane + (from as i64 - at) as usize..][..to - from];
             for (d, &s) in dst.iter_mut().zip(src) {
                 f(d, s);
+            }
+        }
+    }
+}
+
+/// [`Map::holes`], walked by hand: word `w` of every plane inverted into `inv`, `free` the bits at
+/// which some plane still has a hole, and `here` the planes with one at bit `j`. Nested iterator
+/// adapters over the same walk were the build's largest serial step at ten million keys.
+struct Holes<'a> {
+    map: &'a Map,
+    n: u64,
+    words: usize,
+    /// The next word to read, and the one read last.
+    next: usize,
+    w: usize,
+    inv: [u64; 16],
+    free: u64,
+    j: u32,
+    here: u32,
+}
+
+impl Iterator for Holes<'_> {
+    type Item = u64;
+
+    #[inline]
+    fn next(&mut self) -> Option<u64> {
+        let (shift, planes) = (self.map.shift, 1usize << self.map.shift);
+        loop {
+            if self.here != 0 {
+                let p = self.here.trailing_zeros();
+                self.here &= self.here - 1;
+                let v = ((self.w as u64 * 64 + u64::from(self.j)) << shift) | u64::from(p);
+                if v < self.n {
+                    return Some(v);
+                }
+            } else if self.free != 0 {
+                self.j = self.free.trailing_zeros();
+                self.free &= self.free - 1;
+                self.here =
+                    (0..planes).fold(0, |m, p| m | ((self.inv[p] >> self.j) as u32 & 1) << p);
+            } else if self.next < self.words {
+                self.w = self.next;
+                self.next += 1;
+                for p in 0..planes {
+                    self.inv[p] = !self.map.words[p * self.map.plane + self.w];
+                    self.free |= self.inv[p];
+                }
+            } else {
+                return None;
             }
         }
     }
@@ -1485,29 +1525,34 @@ fn group_by_bucket(hs: &[u64], lv: usize, buckets: u64, threads: usize) -> Vec<u
     keys
 }
 
-/// The chunk of each bucket of a first level cut at `starts`, for keys in any order: a table of
-/// the chunk of every `1 << shift`-th bucket, `shift` the largest that keeps every chunk start on
-/// one of them — 14 bits on a level of whole chunks, a table of a few KiB.
+/// The chunk of each bucket of a first level cut at `starts`, for keys in any order: for every
+/// `1 << shift`-th bucket its chunk and where the next chunk starts, `shift` the largest that no
+/// chunk is shorter than, so that a cell of the table holds at most one chunk start past its first
+/// bucket and one compare settles a bucket. 14 bits on a level of whole chunks or of pieces — a
+/// table of a few KiB, where keying it on the starts' common trailing zeros made one of 868 KiB at
+/// a million keys, whose pieces start at odd multiples, out of L2 and read once a key twice over.
 struct ChunkOf {
     shift: u32,
-    table: Vec<u32>,
+    table: Vec<(u64, u32)>,
 }
 
 impl ChunkOf {
     fn new(starts: &[u64], buckets: u64) -> Self {
-        let shift = starts[1..]
+        let shortest = starts
             .iter()
-            .map(|s| s.trailing_zeros())
+            .zip(starts[1..].iter().chain([&buckets]))
+            .map(|(a, b)| b - a)
             .min()
-            .unwrap_or(16)
-            .min(16);
+            .unwrap_or(1)
+            .max(1);
+        let shift = shortest.ilog2().min(16);
         let mut k = 0;
         let table = (0..buckets.div_ceil(1 << shift))
             .map(|i| {
                 while starts.get(k + 1).is_some_and(|&s| s <= i << shift) {
                     k += 1;
                 }
-                k as u32
+                (starts.get(k + 1).copied().unwrap_or(u64::MAX), k as u32)
             })
             .collect();
         Self { shift, table }
@@ -1515,12 +1560,24 @@ impl ChunkOf {
 
     #[inline(always)]
     fn of(&self, bucket: u64) -> usize {
-        self.table[(bucket >> self.shift) as usize] as usize
+        let (next, k) = self.table[(bucket >> self.shift) as usize];
+        k as usize + usize::from(bucket >= next)
     }
 }
 
 /// Groups of chunks a first level over keys in any order copies its keys in, one at a time.
 const GROUPS: u64 = 4;
+
+/// Most keys a first level over keys in any order copies in one group: 32 MiB of copy. A group
+/// after the first is copied by the thread that claims its first chunk, holding the claim, once
+/// the threads still sorting the group before are done — so every later group puts a sort and a
+/// copy in series in front of the chunks it holds, and at a million keys, eight pieces in groups
+/// of 3 / 2 / 2 / 1, the last piece started three such steps behind the first. Tests take a
+/// smaller one, so that the groups' path is still exercised over a level they can afford.
+#[cfg(not(test))]
+const WHOLE_KEYS: usize = 1 << 22;
+#[cfg(test)]
+const WHOLE_KEYS: usize = 1 << 20;
 
 /// A first level's keys in any order, copied out a group of chunks at a time — the groups runs of
 /// chunks over equal shares of the buckets — so that no more than a group's share of the keys is
@@ -1564,7 +1621,7 @@ impl<'a> Grouped<'a> {
     fn new(hs: &'a [u64], buckets: u64, starts: &[u64], threads: usize) -> Self {
         let chunks = starts.len();
         let chunk = ChunkOf::new(starts, buckets);
-        let groups = GROUPS.min(chunks as u64);
+        let groups = if hs.len() <= WHOLE_KEYS { 1 } else { GROUPS }.min(chunks as u64);
         let group_of: Vec<u8> = starts
             .iter()
             .map(|&s| (u128::from(s) * u128::from(groups) / u128::from(buckets)) as u8)
@@ -2365,11 +2422,16 @@ impl V2 {
         // no key landed on takes its predecessor's, or the first.
         let entries =
             levels.iter().skip(1).map(|l| l.n as usize).sum::<usize>() + tail.range as usize;
-        let mut holes: Box<dyn Iterator<Item = u64>> = match maps.first() {
-            Some(first) => Box::new(first.holes(n)),
-            None => Box::new(0..n),
+        // A table of the tail alone has no first level: every value is a hole.
+        let none;
+        let first = match maps.first() {
+            Some(first) => first,
+            None => {
+                none = Map::new(n, 0);
+                &none
+            }
         };
-        let mut holes = holes.by_ref().peekable();
+        let mut holes = first.holes(n).peekable();
         let mut hole = holes.peek().copied().unwrap_or(0);
         let ranges = maps
             .iter()
@@ -3418,7 +3480,31 @@ fn seed_bucket(
         }
         for i in 0..k {
             count!(WINDOWS, 1);
-            u |= if slow >> i & 1 == 1 {
+            u |= if slow >> i & 1 == 1 && period == 64 && end == 64 {
+                // A key whose slice crosses the range's end: its shifts run in up to four
+                // stretches — before and after its slice wraps, each split where its values
+                // fold past `limit` — and each stretch is consecutive bits of one plane, so one
+                // window apiece. The end gaps are made of such keys, and read bit by bit they
+                // were most of the build's serial time.
+                let (o, c, lim) = (offs[i], cut[i], limit - starts[i]);
+                let a = ((lim.saturating_sub(o) + dm) >> shift).min(c);
+                let b = ((lim + slice - o + dm) >> shift).clamp(c, end);
+                let mut w = 0u64;
+                for (t0, t1) in [(0, a), (a, c), (c, b), (b, end)] {
+                    if t0 < t1 {
+                        let (p, q) = taken.at(value(i, t0));
+                        let len = t1 - t0;
+                        let keep = if len == 64 { u64::MAX } else { (1 << len) - 1 };
+                        w |= (taken.window(p, q) & keep) << t0;
+                    }
+                }
+                debug_assert_eq!(
+                    w,
+                    (0..end).fold(0, |w, j| w | (u64::from(taken.get(value(i, j))) << j)),
+                    "the stretches of a key that folds read as its values do"
+                );
+                w
+            } else if slow >> i & 1 == 1 {
                 (0..end).fold(0, |w, j| w | (u64::from(taken.get(value(i, j))) << j))
             } else if period == 64 {
                 // The run after the wrap is the `64 - cut` positions right before the run to
