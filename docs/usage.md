@@ -702,6 +702,13 @@ free-threaded builds get wheels of their own, from the same source with the same
 `cp311-abi3` one. `3.14t` has no stable ABI and gets a version-specific `cp314-cp314t`. Older
 free-threaded builds have no wheel: PyO3 supports `3.14t` and not `3.13t`.
 
+A build sizes its threads to the CPUs the process may use: those its affinity mask allows, fewer
+under a cgroup CPU quota — narrow either (`taskset -c 0-3`, say) to cap them.
+`DoubleArrayIndex` places a large lexicon over a wide alphabet, Chinese words say, on one thread a
+physical core (a CPU off Linux), at most eight, leaving one core to the rest of the system, and
+finishes on one thread if its threads keep waiting on one the OS has put aside, as when several
+builds share a few cores. The index is the same, byte for byte, on any number of threads.
+
 ### Token sequences as keys
 
 Keys are strings, and a sequence of token ids is one without any conversion of note: GPT-2's
