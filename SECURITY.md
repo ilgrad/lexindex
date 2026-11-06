@@ -112,18 +112,20 @@ protecting, put a keyed hash in front.
 
 **`unsafe` is mapping, page allocation, reads whose bound is an invariant rather than a check,
 and a call into code built for an instruction the CPU was checked for.** The library contains
-twenty-three `unsafe fn`s. Twelve carry an obligation a caller outside the crate has to meet:
+twenty-five `unsafe fn`s. Twelve carry an obligation a caller outside the crate has to meet:
 `load_mmap` and `load_mmap_verified` on the five indexes that have anything
 to map (`ClosedHashIndex` is the perfect hash and nothing else), `load_mmap_untrusted` on
-`StringIndex` and `load_mmap` on `DoubleArrayIndex`. The other eleven are internal and their caller
+`StringIndex` and `load_mmap` on `DoubleArrayIndex`. The other thirteen are internal and their caller
 is this crate — `hash::r4` and `hash::r8`, the key hash's unchecked loads; `room::commit`, which
 extends a `Vec` over bytes just written into its spare capacity; `Pages::assume_init`; the double
 array's `decode` and `slot`, a character of a `&str` and a slot read unchecked; the string arena's
-`merged_entry` and `table_at`, an entry and a block read unchecked for a slot below the count; and three builds
+`merged_entry` and `table_at`, an entry and a block read unchecked for a slot below the count; and five builds
 for an instruction the x86-64 baseline lacks, whose one obligation is that the CPU has it — the
 perfect hash's `Remap::get_popcnt`, its remap lookup with `popcnt`, and the double array's
-`place_avx2` and `slots_malformed_avx2`, its build's placement and its load's slot check with AVX2.
-There are seventy-nine `unsafe` blocks:
+`place_avx2`, `Pipeline::help_avx2`, `Pipeline::commit_all_avx2` and `slots_malformed_avx2`, its
+build's placement — on the calling thread and on each thread a parallel placement starts, since a
+closure is compiled for the baseline — and its load's slot check with AVX2.
+There are eighty-one `unsafe` blocks:
 thirteen memory maps, counting the writable one `build_to_file` uses on
 a temporary file it created itself; seven in the huge-page allocator; eight that write into a `Vec`'s
 spare capacity and then extend it; five unchecked loads inside the key hash, where the index is in bounds by the length
@@ -137,7 +139,7 @@ data's length first; one `str::from_utf8_unchecked` over a key the arena holds, 
 of it has been read below 0x80; one
 `String::from_utf8_unchecked` over what the character
 code of a `BDX4` blob decodes, which is whole characters out of a table built from `char`s
-whatever the blob holds — a debug build checks it, and so the fuzz targets do; three calls into
+whatever the blob holds — a debug build checks it, and so the fuzz targets do; five calls into
 those builds, on x86-64 only and each only once `is_x86_feature_detected!` has found its
 instruction — every other target and Miri run the portable build, and tests hold each pair to
 the same answers; one SSE2 compare over a transducer state's transitions, part of the x86-64

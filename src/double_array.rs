@@ -26,6 +26,10 @@
 
 use std::collections::HashMap;
 use std::mem::MaybeUninit;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use std::sync::{Mutex, RwLock};
 
 use crate::IndexError;
 use crate::blob::SharedBytes;
@@ -131,6 +135,7 @@ unsafe fn slot(slots: *const u8, len: usize, s: usize) -> u64 {
 /// The slots in use, as bits, sized for the largest array a slot can address, so that no search
 /// runs off the end; and a summary bit a word, set while the word has a free slot, so that a search
 /// crosses the densely packed bottom of the array 64 words at a time.
+#[derive(Clone)]
 struct Occupancy {
     used: Vec<u64>,
     open: Vec<u64>,
@@ -317,52 +322,90 @@ impl Trie {
 /// it, and one outside it at worst skips a hole. On a small alphabet the free slots left low in the array suit no label, and without the
 /// floors every row rescanned them: a build over 480 k English words took 16.6 s, and 0.5 with
 /// them, placing every row where it did before.
+#[derive(Clone)]
 struct Floors {
     first: Vec<usize>,
-    pair: HashMap<u32, usize>,
-    all: HashMap<Box<[u16]>, usize>,
+    pair: Vec<usize>,
+    all: Vec<usize>,
 }
 
 impl Floors {
-    fn new(max_label: usize) -> Self {
+    fn new(max_label: usize, keys: &Keys) -> Self {
         Self {
             // A first child's slot is at least its label: bases start at 0.
             first: (0..=max_label).collect(),
-            pair: HashMap::new(),
-            all: HashMap::new(),
+            pair: vec![0; keys.pairs],
+            all: vec![0; keys.sets],
         }
     }
 
     /// The floors for the first label, the first two and all of them, 0 where none is known.
-    fn get(&self, labels: &[u16]) -> (usize, usize, usize) {
-        let pair = match labels {
-            [a, b, ..] => self.pair.get(&pair_key(*a, *b)).copied().unwrap_or(0),
-            _ => 0,
-        };
-        let all = if labels.len() > 2 {
-            self.all.get(labels).copied().unwrap_or(0)
-        } else {
-            0
-        };
-        (self.first[usize::from(labels[0])], pair, all)
+    fn get(&self, labels: &[u16], key: Key) -> (usize, usize, usize) {
+        let at = |v: &[usize], i: u32| v.get(i as usize).copied().unwrap_or(0);
+        (
+            self.first[usize::from(labels[0])],
+            at(&self.pair, key.pair),
+            at(&self.all, key.set),
+        )
     }
 
-    fn set_pair(&mut self, labels: &[u16], slot: usize) {
-        self.pair.insert(pair_key(labels[0], labels[1]), slot);
-    }
-
-    fn set_all(&mut self, labels: &[u16], slot: usize) {
-        match self.all.get_mut(labels) {
-            Some(f) => *f = slot,
-            None => {
-                self.all.insert(labels.into(), slot);
-            }
+    fn set(v: &mut [usize], i: u32, slot: usize) {
+        if let Some(f) = v.get_mut(i as usize) {
+            *f = slot;
         }
     }
 }
 
-fn pair_key(a: u16, b: u16) -> u32 {
-    u32::from(a) << 16 | u32::from(b)
+/// Which floors a row shares: rows with the same first two labels share a pair's, rows with the
+/// same labels, three or more, a set's. Numbered once before placement, so that no search or
+/// commit hashes a row's labels.
+#[derive(Clone, Copy)]
+struct Key {
+    pair: u32,
+    set: u32,
+}
+
+impl Key {
+    /// A row of one child's: no pair, no set.
+    const SINGLE: Key = Key {
+        pair: u32::MAX,
+        set: u32::MAX,
+    };
+}
+
+/// The [`Key`] of every row of two or more children, in placement order, and how many pairs and
+/// sets they number.
+struct Keys {
+    of: Vec<Key>,
+    pairs: usize,
+    sets: usize,
+}
+
+impl Keys {
+    fn new(t: &Trie, rows: &[u32]) -> Self {
+        let mut pairs: HashMap<(u16, u16), u32> = HashMap::new();
+        let mut sets: HashMap<&[u16], u32> = HashMap::new();
+        let of = rows
+            .iter()
+            .map(|&v| {
+                let labels = &t.label[t.kids(v as usize)];
+                let n = pairs.len() as u32;
+                let pair = *pairs.entry((labels[0], labels[1])).or_insert(n);
+                let set = if labels.len() > 2 {
+                    let n = sets.len() as u32;
+                    *sets.entry(labels).or_insert(n)
+                } else {
+                    u32::MAX
+                };
+                Key { pair, set }
+            })
+            .collect();
+        Keys {
+            of,
+            pairs: pairs.len(),
+            sets: sets.len(),
+        }
+    }
 }
 
 /// A row of two or more children searches no lower than this many slots under the highest slot
@@ -383,7 +426,7 @@ const WINDOW: usize = 1 << 16;
 const SEARCH_CAP: usize = 1 << 14;
 
 // The rows of two or more children placed and their search rounds, `CHUNK` words each: what the
-// test that holds a build's work to its keys reads.
+// test that holds a build's work to its keys reads. A search counts its rounds on its own thread.
 #[cfg(test)]
 thread_local!(static WORK: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) });
 
@@ -394,158 +437,149 @@ fn lowest(fit: &[u64; CHUNK], w0: usize) -> Option<usize> {
     Some(64 * (w0 + j) + fit[j].trailing_zeros() as usize)
 }
 
-/// Every row's base: the root's is 0, and every other row takes the lowest base no row has
-/// whose slots are all free — at or above the [`WINDOW`]'s start while it applies — the rows with
-/// the most children first. Wide rows are the hard ones to fit, so they go while the array is
-/// sparse; the single-child rows, most of a lexicon's, then fill the holes from the bottom.
-///
-/// A search starts at the highest of its [`Floors`], walks the free slots its first child could
-/// take, `CHUNK` words of 64 at a time, and tests the bases they imply against the other children's
-/// slots, 64 bases a word at once.
-fn place(t: &Trie, max_label: usize) -> Result<Vec<u32>, IndexError> {
-    #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx2") {
-        // SAFETY: the CPU has AVX2.
-        return unsafe { place_avx2(t, max_label) };
-    }
-    place_with(t, max_label)
+/// How a search ended.
+#[derive(Clone, Copy)]
+enum End {
+    /// The lowest first-child slot at or above the start where the row fits.
+    Fit(usize),
+    /// The search crossed [`SEARCH_CAP`] words below the window's start and was told not to jump.
+    Capped,
+    /// A round would start past the last word a base can use.
+    Full,
 }
 
-/// [`place`], its chunk tests four words an instruction rather than two.
-///
-/// # Safety
-/// The CPU must have AVX2.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn place_avx2(t: &Trie, max_label: usize) -> Result<Vec<u32>, IndexError> {
-    place_with(t, max_label)
+/// A search's end, and the lowest slots it passed where the first child, and the first two
+/// children, could go — the floors it learns — if it was asked for them; and the fits it passed,
+/// `fits[..n]`: every one from the start up to `scanned`, at most `N`. The serial search lists one
+/// and stops at it; `N` is a constant so that it carries no list.
+#[derive(Clone, Copy)]
+struct Found<const N: usize> {
+    end: End,
+    first: Option<usize>,
+    pair: Option<usize>,
+    fits: [usize; N],
+    n: usize,
+    scanned: usize,
 }
 
-/// Inlined into each entry point, so that each compiles it for its own instruction set.
-#[inline(always)]
-fn place_with(t: &Trie, max_label: usize) -> Result<Vec<u32>, IndexError> {
-    let too_many = || {
-        IndexError::Build(
-            "double-array: the trie needs more than 8 388 608 slots; bases are 23 bits",
-        )
-    };
-    let nodes = t.label.len();
-    let mut base = vec![0u32; nodes];
-    let mut o = Occupancy::new(max_label);
-    o.take(0);
-    o.take_base(0);
-    for k in t.kids(0) {
-        o.take(usize::from(t.label[k]));
-    }
-    let mut rows: Vec<u32> = (1..nodes as u32)
-        .filter(|&v| !t.kids(v as usize).is_empty())
-        .collect();
-    rows.sort_by_key(|&v| std::cmp::Reverse(t.kids(v as usize).len()));
-    // Every slot below `lo` is in use.
-    let mut lo = 0usize;
-    let mut floors = Floors::new(max_label);
-    // Past this word a base would not fit a slot.
-    let last_word = (MAX_SLOTS - max_label) / 64;
-    // The other children's slots relative to the first child's: a word offset and a shift.
-    let mut rel: Vec<(usize, u32)> = Vec::new();
-    // The highest slot taken, the slots taken, and the single-child rows still to place.
-    let mut top = 0usize;
-    let mut used = 1 + t.kids(0).len();
-    let mut singles = rows
-        .iter()
-        .filter(|&&v| t.kids(v as usize).len() == 1)
-        .count();
-    let span = WINDOW.max(4 * max_label);
-    for v in rows {
-        let labels = &t.label[t.kids(v as usize)];
-        let c0 = usize::from(labels[0]);
-        rel.clear();
-        rel.extend(labels[1..].iter().map(|&c| {
-            let r = usize::from(c) - c0;
-            (r / 64, (r % 64) as u32)
-        }));
-        let w = o.open_from(lo / 64);
-        lo = 64 * w + (!o.used[w]).trailing_zeros() as usize;
-        // The first child's slot: every base is at least 0, every slot below `lo` is used, and
-        // every floor holds. A floor is learned only by a search that started at or below it, and
-        // a longer set's floor can lie above a shorter one's.
-        let (f1, f2, fall) = floors.get(labels);
-        let e1 = lo.max(f1);
-        let e2 = e1.max(f2);
-        let wide = labels.len() > 1;
-        let reach = if wide { top.saturating_sub(span) } else { 0 };
-        let free = (top + 1).saturating_sub(used);
-        let from = if 2 * free < singles { reach } else { 0 };
-        let mut e = e2.max(fall).max(from);
-        let (mut learn1, mut learn2) = (e == e1, e == e2.max(from) && wide);
-        let start = e;
-        #[cfg(test)]
-        if wide {
-            WORK.with(|w| w.set((w.get().0 + 1, w.get().1)));
-        }
-        let s = 'search: loop {
+/// The fits a helper's search lists, those in the round of `CHUNK` words where it finds the first:
+/// when the lowest is taken by a row committed meanwhile, the next one that still fits is the
+/// serial search's, and the committing thread searches only past the round.
+const FITS: usize = 8;
+
+/// What a search is held to besides its row and its start.
+struct Bounds {
+    /// The slot the cap counts from: the serial search's start.
+    origin: usize,
+    /// The window's start; a row of one child has none.
+    reach: usize,
+    wide: bool,
+    last_word: usize,
+    first: bool,
+    pair: bool,
+    /// At the cap, go on from `reach` as the serial search does, rather than stop.
+    jump: bool,
+}
+
+impl Occupancy {
+    /// The lowest first-child slot at or above `e` where the row whose first label is `c0`, and
+    /// whose other children sit `rel` from it, fits: a free slot for every child and a base no row
+    /// has. The search walks the free slots its first child could take, `CHUNK` words of 64 at a
+    /// time, and tests the bases they imply against the other children's slots, 64 bases a word at
+    /// once. It reads the occupancy only, so that searches against one state can run together.
+    #[inline(always)]
+    fn search<const N: usize>(
+        &self,
+        c0: usize,
+        rel: &[(usize, u32)],
+        mut e: usize,
+        q: &Bounds,
+    ) -> Found<N> {
+        let (mut first, mut pair) = (q.first, q.pair);
+        let mut found = Found {
+            end: End::Full,
+            first: None,
+            pair: None,
+            fits: [0; N],
+            n: 0,
+            scanned: e,
+        };
+        found.end = 'search: loop {
             #[cfg(test)]
-            if wide {
+            if q.wide {
                 WORK.with(|w| w.set((w.get().0, w.get().1 + 1)));
             }
-            if wide && e < reach && e - start > 64 * SEARCH_CAP {
-                e = reach;
-                (learn1, learn2) = (false, false);
+            if found.n > 0 {
+                found.scanned = e;
+                break End::Fit(found.fits[0]);
             }
-            let w0 = o.open_from(e / 64);
-            if w0 > last_word {
-                return Err(too_many());
+            if q.wide && e < q.reach && e - q.origin > 64 * SEARCH_CAP {
+                if !q.jump {
+                    break End::Capped;
+                }
+                e = q.reach;
+                (first, pair) = (false, false);
+            }
+            let w0 = self.open_from(e / 64);
+            if w0 > q.last_word {
+                break End::Full;
             }
             let mask0 = if w0 == e / 64 {
                 u64::MAX << (e % 64)
             } else {
                 u64::MAX
             };
-            let open = o.open_words(w0);
+            let open = self.open_words(w0);
             if rel.is_empty() || open.count_ones() <= SPARSE {
                 let mut m = open;
                 while m != 0 {
                     let j = m.trailing_zeros() as usize;
                     m &= m - 1;
                     let w = w0 + j;
-                    let mut f = o.candidates(w, c0);
+                    let mut f = self.candidates(w, c0);
                     if j == 0 {
                         f &= mask0;
                     }
                     if f == 0 {
                         continue;
                     }
-                    if learn1 {
-                        floors.first[c0] = 64 * w + f.trailing_zeros() as usize;
-                        learn1 = false;
+                    if first {
+                        found.first = Some(64 * w + f.trailing_zeros() as usize);
+                        first = false;
                     }
                     for (r, &(dq, sh)) in rel.iter().enumerate() {
-                        f &= !window(&o.used, w + dq, sh);
+                        f &= !window(&self.used, w + dq, sh);
                         if f == 0 {
                             break;
                         }
-                        if r == 0 && learn2 {
-                            floors.set_pair(labels, 64 * w + f.trailing_zeros() as usize);
-                            learn2 = false;
+                        if r == 0 && pair {
+                            found.pair = Some(64 * w + f.trailing_zeros() as usize);
+                            pair = false;
                         }
                     }
-                    if f != 0 {
-                        break 'search 64 * w + f.trailing_zeros() as usize;
+                    while f != 0 && found.n < N {
+                        found.fits[found.n] = 64 * w + f.trailing_zeros() as usize;
+                        found.n += 1;
+                        f &= f - 1;
+                    }
+                    if found.n == N {
+                        found.scanned = found.fits[found.n - 1] + 1;
+                        break 'search End::Fit(found.fits[0]);
                     }
                 }
             } else {
                 // Bit `i` of `fit[j]` stands for the base whose first child is slot
                 // `64 (w0 + j) + i`.
-                let mut fit = o.candidates_chunk(w0, c0);
+                let mut fit = self.candidates_chunk(w0, c0);
                 fit[0] &= mask0;
-                if learn1 {
+                if first {
                     if let Some(s) = lowest(&fit, w0) {
-                        floors.first[c0] = s;
-                        learn1 = false;
+                        found.first = Some(s);
+                        first = false;
                     }
                 }
                 for (r, &(dq, sh)) in rel.iter().enumerate() {
-                    let from: &[u64; CHUNK + 1] = o.used[w0 + dq..w0 + dq + CHUNK + 1]
+                    let from: &[u64; CHUNK + 1] = self.used[w0 + dq..w0 + dq + CHUNK + 1]
                         .try_into()
                         .expect("CHUNK + 1 words");
                     let mut any = 0;
@@ -563,35 +597,674 @@ fn place_with(t: &Trie, max_label: usize) -> Result<Vec<u32>, IndexError> {
                     if any == 0 {
                         break;
                     }
-                    if r == 0 && learn2 {
-                        floors.set_pair(labels, lowest(&fit, w0).expect("a bit is set"));
-                        learn2 = false;
+                    if r == 0 && pair {
+                        found.pair = lowest(&fit, w0);
+                        pair = false;
                     }
                 }
-                if let Some(s) = lowest(&fit, w0) {
-                    break 'search s;
+                if lowest(&fit, w0).is_some() {
+                    for (j, mut f) in fit.into_iter().enumerate() {
+                        while f != 0 && found.n < N {
+                            found.fits[found.n] = 64 * (w0 + j) + f.trailing_zeros() as usize;
+                            found.n += 1;
+                            f &= f - 1;
+                        }
+                    }
+                    if found.n == N {
+                        found.scanned = found.fits[found.n - 1] + 1;
+                        break 'search End::Fit(found.fits[0]);
+                    }
                 }
             }
             e = 64 * (w0 + CHUNK);
         };
-        if labels.len() > 2 {
-            floors.set_all(labels, s);
+        found
+    }
+
+    /// Whether slot `s` is free and base `s - c0` no row's.
+    fn is_candidate(&self, s: usize, c0: usize) -> bool {
+        let x = s - c0 + 64 * self.pad;
+        self.used[s / 64] >> (s % 64) & 1 == 0 && self.taken[x / 64] >> (x % 64) & 1 == 0
+    }
+
+    /// Whether the row of `labels` fits with its first child at slot `s`.
+    fn fits(&self, labels: &[u16], s: usize) -> bool {
+        let c0 = usize::from(labels[0]);
+        self.is_candidate(s, c0)
+            && labels[1..].iter().all(|&c| {
+                let p = s - c0 + usize::from(c);
+                self.used[p / 64] >> (p % 64) & 1 == 0
+            })
+    }
+
+    /// The lowest slot at or above `e` where a first child `c0` could go — with `pair` the first
+    /// of `rel`, the second child, too: the floors a committed row learns, by the same search.
+    #[inline(always)]
+    fn lowest_candidate(
+        &self,
+        c0: usize,
+        pair: &[(usize, u32)],
+        e: usize,
+        last_word: usize,
+    ) -> Option<usize> {
+        let q = Bounds {
+            origin: e,
+            reach: 0,
+            wide: false,
+            last_word,
+            first: false,
+            pair: false,
+            jump: true,
+        };
+        match self.search::<1>(c0, pair, e, &q).end {
+            End::Fit(s) => Some(s),
+            End::Capped | End::Full => None,
         }
-        // No fit lies below `e`, which is at least `c0`.
+    }
+}
+
+/// Where a row's search starts, and which floors it learns.
+struct Start {
+    e: usize,
+    reach: usize,
+    wide: bool,
+    first: bool,
+    pair: bool,
+}
+
+/// The other children's slots relative to the first child's, as a word offset and a shift.
+fn relative(labels: &[u16], rel: &mut Vec<(usize, u32)>) {
+    let c0 = usize::from(labels[0]);
+    rel.clear();
+    rel.extend(labels[1..].iter().map(|&c| {
+        let r = usize::from(c) - c0;
+        (r / 64, (r % 64) as u32)
+    }));
+}
+
+fn too_many() -> IndexError {
+    IndexError::Build("double-array: the trie needs more than 8 388 608 slots; bases are 23 bits")
+}
+
+/// Rows of two or more children below this many are placed on one thread: under it starting the
+/// helpers costs more than the searches they take on.
+const PARALLEL_ROWS: usize = 1 << 12;
+
+/// Over a smaller alphabet the rows are placed on one thread too: their searches are short, and
+/// checking and committing one costs the committing thread about what searching it does. Over
+/// English words, domain names, identifiers and digits (10 to 69 labels) a parallel build was
+/// slower at every thread count tried; over Chinese words and titles (12 045 and 13 695) faster.
+const PARALLEL_LABELS: usize = 1 << 10;
+
+/// The most threads placement runs on. The committing thread's work grows with the helpers' lead,
+/// and the lead with their number: on jieba's lexicon 6 to 8 threads, one a core, built fastest,
+/// 16 (two a core) more slowly than 6.
+const MAX_THREADS: usize = 8;
+
+/// What no row changes: the window's span, the last word a base can use, the alphabet.
+#[derive(Clone, Copy)]
+struct Limits {
+    span: usize,
+    last_word: usize,
+    max_label: usize,
+}
+
+/// What the rows placed so far took and taught: everything a search reads.
+#[derive(Clone)]
+struct State {
+    o: Occupancy,
+    floors: Floors,
+    /// Every slot below is in use.
+    lo: usize,
+    /// The highest slot taken, the slots taken, and the single-child rows still to place.
+    top: usize,
+    used: usize,
+    singles: usize,
+}
+
+impl State {
+    fn new(t: &Trie, max_label: usize, keys: &Keys, singles: usize) -> Self {
+        let mut o = Occupancy::new(max_label);
+        o.take(0);
+        o.take_base(0);
+        for k in t.kids(0) {
+            o.take(usize::from(t.label[k]));
+        }
+        State {
+            o,
+            floors: Floors::new(max_label, keys),
+            lo: 0,
+            top: 0,
+            used: 1 + t.kids(0).len(),
+            singles,
+        }
+    }
+
+    /// The lowest free slot, at or above `self.lo`.
+    fn lowest_free(&self) -> usize {
+        let w = self.o.open_from(self.lo / 64);
+        64 * w + (!self.o.used[w]).trailing_zeros() as usize
+    }
+
+    /// Where the search for the row of `labels` starts with every slot below `lo` in use. Its
+    /// first child's slot: every base is at least 0, every slot below `lo` is used, and every
+    /// floor holds. A floor is learned only by a search that started at or below it, and a longer
+    /// set's floor can lie above a shorter one's.
+    fn start(&self, labels: &[u16], key: Key, lo: usize, lim: Limits) -> Start {
+        let (f1, f2, fall) = self.floors.get(labels, key);
+        let e1 = lo.max(f1);
+        let e2 = e1.max(f2);
+        let wide = labels.len() > 1;
+        let reach = if wide {
+            self.top.saturating_sub(lim.span)
+        } else {
+            0
+        };
+        let free = (self.top + 1).saturating_sub(self.used);
+        let from = if 2 * free < self.singles { reach } else { 0 };
+        let e = e2.max(fall).max(from);
+        Start {
+            e,
+            reach,
+            wide,
+            first: e == e1,
+            pair: e == e2.max(from) && wide,
+        }
+    }
+
+    /// The serial search for the row of `labels`: its first child's slot and the floors it learns.
+    #[inline(always)]
+    fn search_row(
+        &mut self,
+        labels: &[u16],
+        key: Key,
+        rel: &[(usize, u32)],
+        lim: Limits,
+    ) -> Result<(usize, Option<usize>, Option<usize>), IndexError> {
+        self.lo = self.lowest_free();
+        let st = self.start(labels, key, self.lo, lim);
+        let f = self
+            .o
+            .search::<1>(usize::from(labels[0]), rel, st.e, &st.bounds(lim, true));
+        match f.end {
+            End::Fit(s) => Ok((s, f.first, f.pair)),
+            End::Capped | End::Full => Err(too_many()),
+        }
+    }
+
+    /// The search for the row of `labels` against this state, from where it would start now,
+    /// asking for every floor: what a helper runs against a snapshot. Returns the start too.
+    #[inline(always)]
+    fn speculate(
+        &self,
+        labels: &[u16],
+        key: Key,
+        rel: &[(usize, u32)],
+        lim: Limits,
+    ) -> (usize, Found<FITS>) {
+        let st = self.start(labels, key, self.lowest_free(), lim);
+        let q = Bounds {
+            first: true,
+            pair: st.wide,
+            ..st.bounds(lim, false)
+        };
+        (
+            st.e,
+            self.o.search::<FITS>(usize::from(labels[0]), rel, st.e, &q),
+        )
+    }
+
+    /// What the serial search for the row of `labels` would find in this state, from what a
+    /// search `f` from `es` found in an earlier one — or `None` where that says too little.
+    ///
+    /// The earlier search found the lowest fit at or above `es` there, and the slots and bases
+    /// taken since only remove fits. So if the serial start `e` is at or above `es` and the fit
+    /// `s` at or above `e`, the serial search finds no fit below `s` either: `s` if it still fits,
+    /// else the lowest fit past it. The floors it learns are the lowest candidates at or above
+    /// `e`; the earlier search's are those if they still are candidates. A serial search that
+    /// reaches the cap jumps, and so differs: it does not reach it within `SEARCH_CAP` words of `e`.
+    #[inline(always)]
+    fn validate(
+        &mut self,
+        labels: &[u16],
+        key: Key,
+        rel: &[(usize, u32)],
+        lim: Limits,
+        es: usize,
+        f: Found<FITS>,
+    ) -> Option<(usize, Option<usize>, Option<usize>)> {
+        self.lo = self.lowest_free();
+        let st = self.start(labels, key, self.lo, lim);
+        let c0 = usize::from(labels[0]);
+        let capless = !st.wide || st.e >= st.reach;
+        let near = |s: usize| capless || s - st.e <= 64 * SEARCH_CAP;
+        let End::Fit(_) = f.end else {
+            return None;
+        };
+        let listed = &f.fits[..f.n];
+        if es > st.e || f.scanned <= st.e {
+            return None;
+        }
+        // Every fit of the earlier state from `es` up to `scanned` is listed, and the fits now
+        // are among them: the lowest listed one at or above `e` that still fits is the serial
+        // search's, and from `scanned` on it searches.
+        let s = match listed
+            .iter()
+            .find(|&&x| x >= st.e && self.o.fits(labels, x))
+        {
+            Some(&x) => x,
+            None => {
+                let q = Bounds {
+                    first: false,
+                    pair: false,
+                    ..st.bounds(lim, false)
+                };
+                match self.o.search::<1>(c0, rel, f.scanned, &q).end {
+                    End::Fit(s) => s,
+                    End::Capped | End::Full => return None,
+                }
+            }
+        };
+        if !near(s) {
+            return None;
+        }
+        // The earlier search's lowest candidate `x` at or above `es`: none lies below it now
+        // either, so the lowest one at or above `e` is `x` if it still is one, else past it.
+        let floor = |x: Option<usize>, pair: &[(usize, u32)]| -> Option<usize> {
+            let from = match x {
+                Some(x) if x >= st.e => x,
+                _ => st.e,
+            };
+            self.o.lowest_candidate(c0, pair, from, lim.last_word)
+        };
+        let first = if st.first {
+            Some(floor(f.first, &[])?)
+        } else {
+            None
+        };
+        let pair = if st.pair {
+            Some(floor(f.pair, &rel[..1])?)
+        } else {
+            None
+        };
+        Some((s, first, pair))
+    }
+
+    /// Give the row of `labels` the base whose first child is slot `s`, and keep the floors its
+    /// search learned. Returns the base.
+    #[inline(always)]
+    fn commit(
+        &mut self,
+        labels: &[u16],
+        key: Key,
+        s: usize,
+        first: Option<usize>,
+        pair: Option<usize>,
+        max_label: usize,
+    ) -> Result<usize, IndexError> {
+        let c0 = usize::from(labels[0]);
+        if let Some(f) = first {
+            self.floors.first[c0] = f;
+        }
+        if let Some(f) = pair {
+            Floors::set(&mut self.floors.pair, key.pair, f);
+        }
+        Floors::set(&mut self.floors.all, key.set, s);
+        // No fit lies below the search's start, which is at least `c0`.
         let b = s - c0;
         if b + max_label >= MAX_SLOTS {
             return Err(too_many());
         }
-        o.take_base(b);
+        self.o.take_base(b);
         for &c in labels {
-            o.take(b + usize::from(c));
+            self.o.take(b + usize::from(c));
         }
-        top = top.max(b + usize::from(labels[labels.len() - 1]));
-        used += labels.len();
-        singles -= usize::from(!wide);
-        base[v as usize] = b as u32;
+        self.top = self.top.max(b + usize::from(labels[labels.len() - 1]));
+        self.used += labels.len();
+        self.singles -= usize::from(labels.len() == 1);
+        Ok(b)
     }
-    Ok(base)
+}
+
+impl Start {
+    fn bounds(&self, lim: Limits, jump: bool) -> Bounds {
+        Bounds {
+            origin: self.e,
+            reach: self.reach,
+            wide: self.wide,
+            last_word: lim.last_word,
+            first: self.first,
+            pair: self.pair,
+            jump,
+        }
+    }
+}
+
+/// The state placement works on, and the bases it has given.
+struct Placer<'t> {
+    t: &'t Trie,
+    lim: Limits,
+    s: State,
+    base: Vec<u32>,
+}
+
+impl Placer<'_> {
+    /// Place row `v` by itself.
+    #[inline(always)]
+    fn place_one(
+        &mut self,
+        v: usize,
+        key: Key,
+        rel: &mut Vec<(usize, u32)>,
+    ) -> Result<(), IndexError> {
+        let t = self.t;
+        let labels = &t.label[t.kids(v)];
+        relative(labels, rel);
+        #[cfg(test)]
+        if labels.len() > 1 {
+            WORK.with(|w| w.set((w.get().0 + 1, w.get().1)));
+        }
+        let (s, first, pair) = self.s.search_row(labels, key, rel, self.lim)?;
+        self.base[v] = self
+            .s
+            .commit(labels, key, s, first, pair, self.lim.max_label)? as u32;
+        Ok(())
+    }
+}
+
+/// Every row's base: the root's is 0, and every other row takes the lowest base no row has
+/// whose slots are all free — at or above the [`WINDOW`]'s start while it applies — the rows with
+/// the most children first. Wide rows are the hard ones to fit, so they go while the array is
+/// sparse; the single-child rows, most of a lexicon's, then fill the holes from the bottom.
+///
+/// A search starts at the highest of its [`Floors`]. With `threads` above one, helpers search the
+/// rows of two or more children ahead against snapshots of the state, and the calling thread
+/// commits every row in order as the serial loop places it ([`State::validate`], [`Pipeline`]):
+/// the bases are the same for any thread count, byte for byte.
+fn place(t: &Trie, max_label: usize, threads: usize) -> Result<Vec<u32>, IndexError> {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU has AVX2.
+        return unsafe { place_avx2(t, max_label, threads) };
+    }
+    place_with(t, max_label, threads)
+}
+
+/// [`place`], its chunk tests four words an instruction rather than two.
+///
+/// # Safety
+/// The CPU must have AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn place_avx2(t: &Trie, max_label: usize, threads: usize) -> Result<Vec<u32>, IndexError> {
+    place_with(t, max_label, threads)
+}
+
+/// Inlined into each entry point, so that each compiles it for its own instruction set.
+#[inline(always)]
+fn place_with(t: &Trie, max_label: usize, threads: usize) -> Result<Vec<u32>, IndexError> {
+    let mut rows: Vec<u32> = (1..t.label.len() as u32)
+        .filter(|&v| !t.kids(v as usize).is_empty())
+        .collect();
+    rows.sort_by_key(|&v| std::cmp::Reverse(t.kids(v as usize).len()));
+    let wide = rows.partition_point(|&v| t.kids(v as usize).len() > 1);
+    let lim = Limits {
+        span: WINDOW.max(4 * max_label),
+        last_word: (MAX_SLOTS - max_label) / 64,
+        max_label,
+    };
+    let keys = Keys::new(t, &rows[..wide]);
+    let mut p = Placer {
+        t,
+        lim,
+        s: State::new(t, max_label, &keys, rows.len() - wide),
+        base: vec![0; t.label.len()],
+    };
+    let mut rel = Vec::new();
+    if threads > 1 && wide >= PARALLEL_ROWS && max_label >= PARALLEL_LABELS {
+        Pipeline::run(&mut p, &rows[..wide], &keys.of, threads.min(MAX_THREADS))?;
+    } else {
+        for (&v, &key) in rows[..wide].iter().zip(&keys.of) {
+            p.place_one(v as usize, key, &mut rel)?;
+        }
+    }
+    // The single-child rows all want the lowest hole: searched ahead they would collide.
+    for &v in &rows[wide..] {
+        p.place_one(v as usize, Key::SINGLE, &mut rel)?;
+    }
+    Ok(p.base)
+}
+
+/// A helper's search for one row, against the snapshot of some number of rows committed.
+#[derive(Clone, Copy)]
+struct Spec {
+    es: usize,
+    found: Found<FITS>,
+}
+
+/// Helpers search rows ahead of the commit against one of two snapshots of the state, each the
+/// state after some number of rows committed; the calling thread commits every row in order, by
+/// [`State::validate`] where a helper's search says enough and by its own serial search where it
+/// does not or none has finished, and now and then brings the snapshot no helper reads up to date
+/// by replaying the rows committed since. Nothing it commits depends on what the helpers did or
+/// when, and it never waits on them for long.
+struct Pipeline<'a> {
+    t: &'a Trie,
+    rows: &'a [u32],
+    keys: &'a [Key],
+    lim: Limits,
+    /// Helpers read `snaps[current]`.
+    snaps: [RwLock<State>; 2],
+    current: AtomicUsize,
+    /// The next row to search, and the row past the last one a helper may take.
+    next: AtomicUsize,
+    limit: AtomicUsize,
+    stop: AtomicBool,
+    found: Vec<Mutex<Option<Spec>>>,
+}
+
+/// Helpers search at most this many rows a thread ahead of the commit.
+const AHEAD: usize = 2;
+
+/// How long the committing thread waits for a helper's search before it runs its own: longer than
+/// a wide row's search takes, shorter than a helper the scheduler has put aside stays away.
+const PATIENCE: std::time::Duration = std::time::Duration::from_micros(500);
+
+impl<'a> Pipeline<'a> {
+    /// Place `rows`, of two or more children each, with `threads` threads, the calling one too.
+    #[inline(always)]
+    fn run(
+        p: &mut Placer<'a>,
+        rows: &'a [u32],
+        keys: &'a [Key],
+        threads: usize,
+    ) -> Result<(), IndexError> {
+        let snap = || RwLock::new(p.s.clone());
+        let pl = Pipeline {
+            t: p.t,
+            rows,
+            keys,
+            lim: p.lim,
+            snaps: [snap(), snap()],
+            current: AtomicUsize::new(0),
+            next: AtomicUsize::new(0),
+            limit: AtomicUsize::new(AHEAD * threads),
+            stop: AtomicBool::new(false),
+            found: rows.iter().map(|_| Mutex::new(None)).collect(),
+        };
+        // A closure is compiled for the baseline even inside an AVX2 function: each thread enters
+        // its own AVX2 build.
+        #[cfg(target_arch = "x86_64")]
+        let avx2 = std::is_x86_feature_detected!("avx2");
+        std::thread::scope(|scope| {
+            for _ in 1..threads {
+                scope.spawn(|| {
+                    #[cfg(target_arch = "x86_64")]
+                    if avx2 {
+                        // SAFETY: the CPU has AVX2.
+                        return unsafe { pl.help_avx2() };
+                    }
+                    pl.help();
+                });
+            }
+            let _stop = Stop(&pl.stop);
+            #[cfg(target_arch = "x86_64")]
+            if avx2 {
+                // SAFETY: the CPU has AVX2.
+                return unsafe { pl.commit_all_avx2(p, threads) };
+            }
+            pl.commit_all(p, threads)
+        })
+    }
+
+    /// [`Self::help`] with AVX2.
+    ///
+    /// # Safety
+    /// The CPU must have AVX2.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn help_avx2(&self) {
+        self.help();
+    }
+
+    /// [`Self::commit_all`] with AVX2.
+    ///
+    /// # Safety
+    /// The CPU must have AVX2.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn commit_all_avx2(&self, p: &mut Placer<'_>, threads: usize) -> Result<(), IndexError> {
+        self.commit_all(p, threads)
+    }
+
+    fn labels(&self, i: usize) -> &'a [u16] {
+        &self.t.label[self.t.kids(self.rows[i] as usize)]
+    }
+
+    /// A helper: search the next row nobody has taken, until there are none.
+    #[inline(always)]
+    fn help(&self) {
+        let mut rel = Vec::new();
+        let mut idle = 0u32;
+        while !self.stop.load(Acquire) {
+            let i = self.next.load(Relaxed);
+            if i >= self.rows.len() {
+                return;
+            }
+            if i >= self.limit.load(Acquire) {
+                idle += 1;
+                if idle < 1 << 10 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
+                continue;
+            }
+            if self
+                .next
+                .compare_exchange_weak(i, i + 1, Relaxed, Relaxed)
+                .is_err()
+            {
+                continue;
+            }
+            idle = 0;
+            let labels = self.labels(i);
+            relative(labels, &mut rel);
+            let spec = {
+                let snap = self.snaps[self.current.load(Acquire)]
+                    .read()
+                    .expect("a double-array placer panicked");
+                let (es, found) = snap.speculate(labels, self.keys[i], &rel, self.lim);
+                Spec { es, found }
+            };
+            *self.found[i]
+                .lock()
+                .expect("a double-array placer panicked") = Some(spec);
+        }
+    }
+
+    /// The committing thread: every row in order.
+    #[inline(always)]
+    fn commit_all(&self, p: &mut Placer<'_>, threads: usize) -> Result<(), IndexError> {
+        let mut rel = Vec::new();
+        // `(row, slot, floors)` of every row committed, to replay into the snapshots, and how
+        // many of them each snapshot holds. Only this thread writes a snapshot or `current`.
+        let mut log: Vec<(usize, usize, Option<usize>, Option<usize>)> =
+            Vec::with_capacity(self.rows.len());
+        let mut held = [0usize; 2];
+        for j in 0..self.rows.len() {
+            self.limit.store(j + AHEAD * threads, Release);
+            let c = self.current.load(Relaxed);
+            if log.len() - held[c] >= threads {
+                if let Ok(mut other) = self.snaps[1 - c].try_write() {
+                    for &(i, at, first, pair) in &log[held[1 - c]..] {
+                        let key = self.keys[i];
+                        other.commit(self.labels(i), key, at, first, pair, self.lim.max_label)?;
+                    }
+                    other.lo = p.s.lo;
+                    held[1 - c] = log.len();
+                    drop(other);
+                    self.current.store(1 - c, Release);
+                }
+            }
+            let labels = self.labels(j);
+            let key = self.keys[j];
+            relative(labels, &mut rel);
+            let known = self
+                .wait(j)
+                .and_then(|h| p.s.validate(labels, key, &rel, p.lim, h.es, h.found));
+            let (s, first, pair) = match known {
+                Some(k) => k,
+                None => p.s.search_row(labels, key, &rel, p.lim)?,
+            };
+            let v = self.rows[j] as usize;
+            p.base[v] = p.s.commit(labels, key, s, first, pair, p.lim.max_label)? as u32;
+            log.push((j, s, first, pair));
+        }
+        Ok(())
+    }
+
+    /// A helper's search for row `j`, waiting a while for one that is running; `None` if nobody
+    /// had taken the row (now this thread has) or the wait ran out.
+    fn wait(&self, j: usize) -> Option<Spec> {
+        let mut since: Option<std::time::Instant> = None;
+        let mut spin = 0u32;
+        loop {
+            spin = spin.wrapping_add(1);
+            if let Some(s) = self.found[j]
+                .lock()
+                .expect("a double-array placer panicked")
+                .take()
+            {
+                return Some(s);
+            }
+            if self.next.load(Relaxed) == j
+                && self
+                    .next
+                    .compare_exchange(j, j + 1, Relaxed, Relaxed)
+                    .is_ok()
+            {
+                return None;
+            }
+            if spin % 64 == 0 {
+                let t = *since.get_or_insert_with(std::time::Instant::now);
+                if t.elapsed() > PATIENCE {
+                    return None;
+                }
+            }
+            std::hint::spin_loop();
+        }
+    }
+}
+
+/// Tells the helpers to stop when the committing thread leaves, by an error or a panic too, so
+/// that the scope they run in can end.
+struct Stop<'a>(&'a AtomicBool);
+
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Release);
+    }
 }
 
 /// Whether some slot names a row running past an array of `n_slots` or an id past `n`, which a
@@ -714,11 +1387,13 @@ impl DoubleArrayIndex {
             keys.sort_unstable_by(|a, b| a.as_ref().cmp(b.as_ref()));
             keys.dedup_by(|a, b| a.as_ref() == b.as_ref());
         }
-        Self::build_ranked(&keys)
+        let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        Self::build_ranked(&keys, threads)
     }
 
-    /// `keys` sorted and distinct; a key's id is its position.
-    fn build_ranked<S: AsRef<str>>(keys: &[S]) -> Result<Self, IndexError> {
+    /// `keys` sorted and distinct; a key's id is its position. `threads` changes how long the
+    /// placement takes, never what it places.
+    fn build_ranked<S: AsRef<str>>(keys: &[S], threads: usize) -> Result<Self, IndexError> {
         let n = keys.len();
         if n > MAX_KEYS {
             return Err(IndexError::Build(
@@ -792,7 +1467,7 @@ impl DoubleArrayIndex {
         let trie = Trie::build(&labels, &starts, usize::from(empty.is_some()));
         drop((labels, starts));
 
-        let base = place(&trie, max_label)?;
+        let base = place(&trie, max_label, threads)?;
         let n_slots = if max_label == 0 {
             0
         } else {
@@ -1485,11 +2160,13 @@ mod tests {
         check(&keys(), &[long]);
     }
 
-    /// `place` takes the AVX2 copy where the CPU has one; the baseline copy places every row alike.
+    /// `place` takes the AVX2 copy where the CPU has one; the baseline copy places every row alike,
+    /// and so does every thread count.
     #[test]
-    fn every_instruction_set_places_alike() {
-        // Keys of one to four characters drawn from 512, skewed, so that rows run from one child
-        // to hundreds.
+    fn every_instruction_set_and_thread_count_places_alike() {
+        // Keys of one to four characters drawn from 2 048, skewed, so that rows run from one child
+        // to hundreds; and keys of three under 4 096 two-character prefixes, so that there are
+        // rows of a few children enough for the placement to run in parallel.
         let mut x = 0x9E37_79B9_7F4A_7C15u64;
         let mut next = move || {
             x ^= x << 13;
@@ -1497,17 +2174,21 @@ mod tests {
             x ^= x << 17;
             x
         };
+        let char = |c: u64| char::from_u32(0x4E00 + c as u32).unwrap();
         let mut keys: Vec<String> = (0..20_000)
             .map(|_| {
                 let len = 1 + next() % 4;
                 (0..len)
-                    .map(|_| {
-                        let c = (next() % 512).min(next() % 512) as u32;
-                        char::from_u32(0x4E00 + c).unwrap()
-                    })
+                    .map(|_| char((next() % 2048).min(next() % 2048)))
                     .collect()
             })
             .collect();
+        keys.extend((0..20_000).map(|_| {
+            [next() % 64, next() % 64, next() % 2048]
+                .map(char)
+                .iter()
+                .collect()
+        }));
         keys.sort_unstable();
         keys.dedup();
         let mut chars: Vec<char> = keys.iter().flat_map(|k| k.chars()).collect();
@@ -1523,10 +2204,23 @@ mod tests {
         }
         starts.push(labels.len());
         let t = Trie::build(&labels, &starts, 0);
-        assert_eq!(
-            place(&t, chars.len()).unwrap(),
-            place_with(&t, chars.len()).unwrap()
-        );
+        let want = place_with(&t, chars.len(), 1).unwrap();
+        assert_eq!(place(&t, chars.len(), 1).unwrap(), want);
+        let wide = (1..t.label.len()).filter(|&v| t.kids(v).len() > 1).count();
+        assert!(wide >= PARALLEL_ROWS, "{wide} wide rows");
+        assert!(chars.len() >= PARALLEL_LABELS, "{} labels", chars.len());
+        for threads in [2, 3, 8] {
+            assert_eq!(
+                place(&t, chars.len(), threads).unwrap(),
+                want,
+                "{threads} threads"
+            );
+            assert_eq!(
+                place_with(&t, chars.len(), threads).unwrap(),
+                want,
+                "{threads} threads"
+            );
+        }
     }
 
     #[test]
@@ -1548,17 +2242,22 @@ mod tests {
                     .collect()
             })
             .collect();
+        let mut sorted = keys.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        // On one thread: a search counts its rounds on the thread it runs on.
         WORK.with(|w| w.set((0, 0)));
-        let idx = DoubleArrayIndex::build(&keys).unwrap();
+        let idx = DoubleArrayIndex::build_ranked(&sorted, 1).unwrap();
         let (rows, rounds) = WORK.with(std::cell::Cell::get);
         let bound = (WINDOW / 64 / CHUNK + 2) as f64;
         assert!(
             rounds as f64 / rows as f64 <= bound,
             "{rounds} rounds over {rows} wide rows, more than {bound} a row"
         );
-        let mut sorted = keys.clone();
-        sorted.sort_unstable();
-        sorted.dedup();
+        assert_eq!(
+            idx.to_bytes(),
+            DoubleArrayIndex::build(&keys).unwrap().to_bytes()
+        );
         for (i, k) in sorted.iter().enumerate() {
             assert_eq!(idx.id(k), Some(i as u64), "{k}");
         }
