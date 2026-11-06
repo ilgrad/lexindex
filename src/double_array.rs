@@ -702,6 +702,71 @@ const PARALLEL_LABELS: usize = 1 << 10;
 /// 16 (two a core) more slowly than 6.
 const MAX_THREADS: usize = 8;
 
+/// The threads a parallel placement runs on over `cores` physical cores: one a core, as the chunk
+/// test gains nothing from a core's second hardware thread, and one core left to the rest of the
+/// system, as the [`Team`]'s threads wait for each other every row and the row for whichever one
+/// the OS has put aside — at most [`MAX_THREADS`], and never none.
+fn placement_threads(cores: usize) -> usize {
+    cores.saturating_sub(1).clamp(1, MAX_THREADS)
+}
+
+/// The physical cores among the CPUs this thread may run on, at most `available_parallelism`,
+/// which a cgroup's CPU quota caps too; `available_parallelism` itself off Linux, or where the
+/// topology cannot be read.
+fn physical_cores() -> usize {
+    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    #[cfg(target_os = "linux")]
+    if let Some(cores) = linux_cores() {
+        return cores.min(cpus);
+    }
+    cpus
+}
+
+/// The cores of the online CPUs this thread's affinity mask allows, as sysfs groups them: the
+/// distinct sets of hardware threads that share one. `None` where a read or a parse fails.
+#[cfg(target_os = "linux")]
+fn linux_cores() -> Option<usize> {
+    let read = |path: &str| std::fs::read_to_string(path).ok();
+    // This thread's mask, which the helpers it starts inherit; before Linux 3.17 the process's.
+    let status = read("/proc/thread-self/status").or_else(|| read("/proc/self/status"))?;
+    let allowed = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Cpus_allowed_list:"))?;
+    // The mask may name CPUs that are offline, or absent: it starts as every CPU the kernel could
+    // bring up.
+    let mut online = cpu_list(&read("/sys/devices/system/cpu/online")?)?;
+    online.sort_unstable();
+    let mut cores = Vec::new();
+    for cpu in cpu_list(allowed)? {
+        if online.binary_search(&cpu).is_err() {
+            continue;
+        }
+        let dir = format!("/sys/devices/system/cpu/cpu{cpu}/topology");
+        let siblings = read(&format!("{dir}/core_cpus_list"))
+            .or_else(|| read(&format!("{dir}/thread_siblings_list")))?;
+        cores.push(cpu_list(&siblings)?);
+    }
+    cores.sort_unstable();
+    cores.dedup();
+    (!cores.is_empty()).then_some(cores.len())
+}
+
+/// The CPUs a Linux CPU list names, such as `0-3,8,10-11`; `None` for anything else.
+#[cfg(target_os = "linux")]
+fn cpu_list(s: &str) -> Option<Vec<usize>> {
+    let mut cpus = Vec::new();
+    for part in s.trim().split(',') {
+        let (lo, hi) = part.split_once('-').unwrap_or((part, part));
+        let (lo, hi): (usize, usize) = (lo.parse().ok()?, hi.parse().ok()?);
+        // Far past any kernel's CPU count: a list no kernel wrote does not allocate at will.
+        if lo > hi || hi >= 1 << 16 {
+            return None;
+        }
+        cpus.extend(lo..=hi);
+    }
+    Some(cpus)
+}
+
 /// What no row changes: the window's span, the last word a base can use, the alphabet.
 #[derive(Clone, Copy)]
 struct Limits {
@@ -982,11 +1047,11 @@ impl Placer<'_> {
 /// the most children first. Wide rows are the hard ones to fit, so they go while the array is
 /// sparse; the single-child rows, most of a lexicon's, then fill the holes from the bottom.
 ///
-/// A search starts at the highest of its [`Floors`]. With `threads` above one, helpers search the
+/// A search starts at the highest of its [`Floors`]. With more than one thread, helpers search the
 /// rows of two or more children ahead against snapshots of the state, and the calling thread
 /// commits every row in order as the serial loop places it ([`State::validate`], [`Pipeline`]):
 /// the bases are the same for any thread count, byte for byte.
-fn place(t: &Trie, max_label: usize, threads: usize) -> Result<Vec<u32>, IndexError> {
+fn place(t: &Trie, max_label: usize, threads: Option<usize>) -> Result<Vec<u32>, IndexError> {
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
         // SAFETY: the CPU has AVX2.
@@ -1001,18 +1066,24 @@ fn place(t: &Trie, max_label: usize, threads: usize) -> Result<Vec<u32>, IndexEr
 /// The CPU must have AVX2.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn place_avx2(t: &Trie, max_label: usize, threads: usize) -> Result<Vec<u32>, IndexError> {
+unsafe fn place_avx2(
+    t: &Trie,
+    max_label: usize,
+    threads: Option<usize>,
+) -> Result<Vec<u32>, IndexError> {
     place_with(t, max_label, threads, true, TEAM)
 }
 
 /// Inlined into each entry point, so that each compiles it for its own instruction set. `avx2`
 /// picks the build every thread a parallel placement starts enters — the AVX2 one only where the
 /// CPU has it — and `team` the [`Team`] over the [`Pipeline`]: the tests run each of the four.
+/// `threads` is how many threads a parallel placement runs on, `None` for the
+/// [`placement_threads`] of the [`physical_cores`], read only once the trie is wide enough.
 #[inline(always)]
 fn place_with(
     t: &Trie,
     max_label: usize,
-    threads: usize,
+    threads: Option<usize>,
     avx2: bool,
     team: bool,
 ) -> Result<Vec<u32>, IndexError> {
@@ -1034,28 +1105,21 @@ fn place_with(
         base: vec![0; t.label.len()],
     };
     let mut rel = Vec::new();
-    if team && threads > 1 && wide >= PARALLEL_ROWS && max_label >= PARALLEL_LABELS {
+    let threads = match threads {
+        _ if wide < PARALLEL_ROWS || max_label < PARALLEL_LABELS => 1,
+        Some(threads) => threads.min(MAX_THREADS),
+        None => placement_threads(physical_cores()),
+    };
+    if team && threads > 1 {
         // The team searches the rows of `TEAM_MIN` children or more; the narrower ones are a round
-        // or two each, shorter than waking it.
+        // or two each, shorter than waking it. Should it disband, the serial loop places the rest.
         let team = rows.partition_point(|&v| t.kids(v as usize).len() >= TEAM_MIN);
-        Team::run(
-            &mut p,
-            &rows[..team],
-            &keys.of[..team],
-            threads.min(MAX_THREADS),
-            avx2,
-        )?;
-        for (&v, &key) in rows[team..wide].iter().zip(&keys.of[team..]) {
+        let placed = Team::run(&mut p, &rows[..team], &keys.of[..team], threads, avx2)?;
+        for (&v, &key) in rows[placed..wide].iter().zip(&keys.of[placed..]) {
             p.place_one(v as usize, key, &mut rel)?;
         }
-    } else if threads > 1 && wide >= PARALLEL_ROWS && max_label >= PARALLEL_LABELS {
-        Pipeline::run(
-            &mut p,
-            &rows[..wide],
-            &keys.of,
-            threads.min(MAX_THREADS),
-            avx2,
-        )?;
+    } else if threads > 1 {
+        Pipeline::run(&mut p, &rows[..wide], &keys.of, threads, avx2)?;
     } else {
         for (&v, &key) in rows[..wide].iter().zip(&keys.of) {
             p.place_one(v as usize, key, &mut rel)?;
@@ -1313,19 +1377,39 @@ impl Drop for Stop<'_> {
 }
 
 /// A fault a test injects into the parallel placements the thread that sets it runs: helper
-/// `refuse` (1 and up) does not start, as `Scope::spawn` panics when the OS refuses a thread, and
-/// team helper `panic` panics inside its first open job. 0 for none.
+/// `refuse` (1 and up) does not start, as `Scope::spawn` panics when the OS refuses a thread, team
+/// helper `panic` panics inside its first open job, and team helper `stall` sleeps inside every job
+/// it searches, as one the OS puts aside there does. 0 for none. And the calling thread waits for
+/// every team helper to park before each of the team's first `pause` rows; a `patient` team never
+/// disbands.
 #[cfg(test)]
 #[derive(Clone, Copy)]
 struct Fault {
     refuse: usize,
     panic: usize,
+    stall: usize,
+    pause: usize,
+    patient: bool,
 }
 
 #[cfg(test)]
-thread_local!(static FAULT: std::cell::Cell<Fault> = const {
-    std::cell::Cell::new(Fault { refuse: 0, panic: 0 })
-});
+impl Fault {
+    const NONE: Fault = Fault {
+        refuse: 0,
+        panic: 0,
+        stall: 0,
+        pause: 0,
+        patient: false,
+    };
+}
+
+#[cfg(test)]
+thread_local!(static FAULT: std::cell::Cell<Fault> = const { std::cell::Cell::new(Fault::NONE) });
+
+// The jobs whose opening woke parked helpers, and the teams disbanded, on this thread: what the
+// tests of parking and of a stalled helper read.
+#[cfg(test)]
+thread_local!(static TEAMS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) });
 
 #[cfg(test)]
 fn fault() -> Fault {
@@ -1337,6 +1421,28 @@ const TEAM: bool = true;
 
 /// Rows of at least this many children are searched by the [`Team`].
 const TEAM_MIN: usize = 3;
+
+/// A [`Team`] helper with no job spins this many times for one, about 18 µs here — the calling
+/// thread opens a job every few microseconds while the team places — then yields [`YIELDS`] times,
+/// then parks: the calling thread is placing on its own, or the OS has put it aside.
+const SPIN: u32 = 1 << 10;
+const YIELDS: u32 = 1 << 6;
+
+/// A parked helper looks for a job, or the end of the team, at least this often.
+const PARK: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// The calling thread spins this many times for the helpers to leave a job, about 18 µs here,
+/// before it yields to them and times the wait: no clock is read while the team keeps up.
+const WAIT_SPIN: u32 = 1 << 10;
+
+/// A wait for the helpers to leave a job longer than this is a stall: a helper the OS put aside
+/// inside a block holds the row up until it runs again, a time slice of milliseconds. A wait the
+/// team keeps up with is one block's search, microseconds.
+const STALL: std::time::Duration = std::time::Duration::from_micros(200);
+
+/// After this many stalls the [`Team`] disbands, and the serial search places the rest of its
+/// rows: its threads are waiting on each other more than they search.
+const STALLS: usize = 4;
 
 /// The row the [`Team`] searches, and where: the serial search's start and the floors it learns.
 struct Job<'a> {
@@ -1367,9 +1473,16 @@ struct Finds {
 /// thread count and any schedule, and nothing is copied or validated.
 ///
 /// The calling thread writes the state and the job only while no helper reads them: it opens a
-/// job by `epoch` (Release), closes it by `closed`, and waits for `active` to fall to 0. A helper
-/// counts itself in `active` before it checks that the job it saw is still open; with both sides
+/// job by `epoch`, closes it by `closed`, and waits for `active` to fall to 0. A helper counts
+/// itself in `active` before it checks that the job it saw is still open; with both sides
 /// `SeqCst`, either the helper sees it closed or the calling thread sees the helper.
+///
+/// A helper with no job for long parks, counted in `sleeping`, and the calling thread unparks the
+/// helpers as it opens a job while any is counted. A wake it misses costs that helper's share of
+/// the job and nothing else: the calling thread searches every block no helper claims, and never
+/// waits for a helper that is not in `active`. The team disbands once its waits for a helper the OS
+/// put aside have stalled [`STALLS`] times; the serial search, which the team only ever repeats,
+/// places the rest.
 struct Team<'a> {
     s: UnsafeCell<&'a mut State>,
     job: UnsafeCell<Job<'a>>,
@@ -1377,14 +1490,36 @@ struct Team<'a> {
     epoch: AtomicUsize,
     closed: AtomicUsize,
     active: AtomicUsize,
+    sleeping: AtomicUsize,
     /// The next block to claim, and the lowest block a fit was found in.
     next: AtomicUsize,
     best: AtomicUsize,
     quit: AtomicBool,
     finds: Vec<Finds>,
-    /// The helper a test has panic inside its first open job, 0 for none.
+    /// The helpers a test has panic inside its first open job, and sleep inside every job, 0 for
+    /// none; the rows before which the calling thread waits for every helper to park.
     #[cfg(test)]
     panics: usize,
+    #[cfg(test)]
+    stalls: usize,
+    #[cfg(test)]
+    pauses: usize,
+}
+
+/// Tells the team's helpers to quit, and wakes the parked ones, when the calling thread leaves —
+/// by an error or a panic too — so that the scope they run in can end.
+struct Quit<'a> {
+    quit: &'a AtomicBool,
+    helpers: Vec<std::thread::Thread>,
+}
+
+impl Drop for Quit<'_> {
+    fn drop(&mut self) {
+        self.quit.store(true, Release);
+        for h in &self.helpers {
+            h.unpark();
+        }
+    }
 }
 
 /// A helper's count in [`Team`]'s `active`, given back when it leaves the job — by a panic too,
@@ -1410,7 +1545,8 @@ unsafe impl Sync for Team<'_> {}
 
 impl<'a> Team<'a> {
     /// Place `rows` in order, the team searching each, with `threads` threads, the calling one too,
-    /// each in the AVX2 build if `avx2` and the CPU has it.
+    /// each in the AVX2 build if `avx2` and the CPU has it. Returns how many it placed: all of
+    /// them, or the rows before the team disbanded.
     #[inline(always)]
     fn run(
         p: &mut Placer<'a>,
@@ -1418,7 +1554,7 @@ impl<'a> Team<'a> {
         keys: &[Key],
         threads: usize,
         avx2: bool,
-    ) -> Result<(), IndexError> {
+    ) -> Result<usize, IndexError> {
         let t = p.t;
         let team = Team {
             s: UnsafeCell::new(&mut p.s),
@@ -1433,6 +1569,7 @@ impl<'a> Team<'a> {
             epoch: AtomicUsize::new(0),
             closed: AtomicUsize::new(0),
             active: AtomicUsize::new(0),
+            sleeping: AtomicUsize::new(0),
             next: AtomicUsize::new(0),
             best: AtomicUsize::new(usize::MAX),
             quit: AtomicBool::new(false),
@@ -1445,6 +1582,10 @@ impl<'a> Team<'a> {
                 .collect(),
             #[cfg(test)]
             panics: fault().panic,
+            #[cfg(test)]
+            stalls: fault().stall,
+            #[cfg(test)]
+            pauses: fault().pause,
         };
         let base = &mut p.base;
         // As in `Pipeline::run`: each thread enters the caller's build, AVX2 only where it can.
@@ -1453,12 +1594,15 @@ impl<'a> Team<'a> {
         #[cfg(not(target_arch = "x86_64"))]
         let _ = avx2;
         std::thread::scope(|scope| {
-            let _quit = Stop(&team.quit);
+            let mut quit = Quit {
+                quit: &team.quit,
+                helpers: Vec::new(),
+            };
             for slot in 1..threads {
                 #[cfg(test)]
                 assert_ne!(fault().refuse, slot, "the OS refused helper {slot}");
                 let team = &team;
-                scope.spawn(move || {
+                let helper = scope.spawn(move || {
                     #[cfg(target_arch = "x86_64")]
                     if avx2 {
                         // SAFETY: the CPU has AVX2.
@@ -1466,13 +1610,14 @@ impl<'a> Team<'a> {
                     }
                     team.help(slot);
                 });
+                quit.helpers.push(helper.thread().clone());
             }
             #[cfg(target_arch = "x86_64")]
             if avx2 {
                 // SAFETY: the CPU has AVX2.
-                return unsafe { team.place_all_avx2(t, rows, keys, base) };
+                return unsafe { team.place_all_avx2(t, rows, keys, base, &quit.helpers) };
             }
-            team.place_all(t, rows, keys, base)
+            team.place_all(t, rows, keys, base, &quit.helpers)
         })
     }
 
@@ -1498,8 +1643,9 @@ impl<'a> Team<'a> {
         rows: &[u32],
         keys: &[Key],
         base: &mut [u32],
-    ) -> Result<(), IndexError> {
-        self.place_all(t, rows, keys, base)
+        helpers: &[std::thread::Thread],
+    ) -> Result<usize, IndexError> {
+        self.place_all(t, rows, keys, base, helpers)
     }
 
     /// A helper: search every job opened, until told to quit.
@@ -1511,10 +1657,20 @@ impl<'a> Team<'a> {
             let e = self.epoch.load(Acquire);
             if e == seen {
                 idle = idle.saturating_add(1);
-                if idle < 1 << 12 {
+                if idle < SPIN {
                     std::hint::spin_loop();
-                } else {
+                } else if idle < SPIN + YIELDS {
                     std::thread::yield_now();
+                } else {
+                    // Counted before it reads `epoch` again, while the calling thread opens a job
+                    // before it reads `sleeping`, all four `SeqCst`: this thread sees the job, or
+                    // the calling thread sees this one counted and unparks it — before it parks
+                    // too, and then the park returns at once.
+                    self.sleeping.fetch_add(1, SeqCst);
+                    if self.epoch.load(SeqCst) == seen && !self.quit.load(Acquire) {
+                        std::thread::park_timeout(PARK);
+                    }
+                    self.sleeping.fetch_sub(1, Relaxed);
                 }
                 continue;
             }
@@ -1524,6 +1680,10 @@ impl<'a> Team<'a> {
             if self.closed.load(SeqCst) < seen {
                 #[cfg(test)]
                 assert_ne!(self.panics, slot, "helper {slot} failed inside a job");
+                #[cfg(test)]
+                if self.stalls == slot {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
                 self.work(slot);
             }
         }
@@ -1575,7 +1735,8 @@ impl<'a> Team<'a> {
         out.pair.store(pair, Relaxed);
     }
 
-    /// The calling thread: every row in order, the team searching those it may.
+    /// The calling thread: every row in order, the team searching those it may, until the team
+    /// has stalled [`STALLS`] times. Returns how many rows it placed.
     #[inline(always)]
     fn place_all(
         &self,
@@ -1583,26 +1744,63 @@ impl<'a> Team<'a> {
         rows: &[u32],
         keys: &[Key],
         base: &mut [u32],
-    ) -> Result<(), IndexError> {
+        helpers: &[std::thread::Thread],
+    ) -> Result<usize, IndexError> {
         let lim = self.lim;
-        for (&v, &key) in rows.iter().zip(keys) {
+        let mut stalls = 0;
+        #[cfg(not(test))]
+        let most = STALLS;
+        #[cfg(test)]
+        let most = if fault().patient { usize::MAX } else { STALLS };
+        for (i, (&v, &key)) in rows.iter().zip(keys).enumerate() {
+            if stalls >= most {
+                #[cfg(test)]
+                TEAMS.with(|c| c.set((c.get().0, c.get().1 + 1)));
+                return Ok(i);
+            }
+            #[cfg(test)]
+            if i < self.pauses {
+                while self.sleeping.load(SeqCst) + 1 < self.finds.len() {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
             let labels = &t.label[t.kids(v as usize)];
-            let (at, first, pair) = self.search(labels, key, lim)?;
+            let (at, first, pair) = self.search(labels, key, lim, helpers, &mut stalls)?;
             // SAFETY: no job is open and no helper is in `active`: this thread alone has the state.
             let s = unsafe { &mut **self.s.get() };
             base[v as usize] = s.commit(labels, key, at, first, pair, lim.max_label)? as u32;
         }
-        Ok(())
+        Ok(rows.len())
+    }
+
+    /// Wait for every helper to leave the job just closed; whether the wait stalled.
+    fn wait(&self) -> bool {
+        let mut spins = 0;
+        let mut since = None;
+        while self.active.load(SeqCst) != 0 {
+            if spins < WAIT_SPIN {
+                spins += 1;
+                std::hint::spin_loop();
+            } else {
+                since.get_or_insert_with(std::time::Instant::now);
+                // A helper the OS put aside on this thread's CPU may run.
+                std::thread::yield_now();
+            }
+        }
+        since.is_some_and(|t| t.elapsed() > STALL)
     }
 
     /// The serial search's answer for the row of `labels`, by the team where the search cannot
-    /// reach the cap (whose jump the blocks do not model), by this thread alone elsewhere.
+    /// reach the cap (whose jump the blocks do not model), by this thread alone elsewhere; a wait
+    /// for the team that stalls counts in `stalls`.
     #[inline(always)]
     fn search(
         &self,
         labels: &'a [u16],
         key: Key,
         lim: Limits,
+        helpers: &[std::thread::Thread],
+        stalls: &mut usize,
     ) -> Result<(usize, Option<usize>, Option<usize>), IndexError> {
         // SAFETY: no job is open and no helper is in `active`.
         let (s, job) = unsafe { (&mut **self.s.get(), &mut *self.job.get()) };
@@ -1623,12 +1821,17 @@ impl<'a> Team<'a> {
             f.first.store(usize::MAX, Relaxed);
             f.pair.store(usize::MAX, Relaxed);
         }
-        let epoch = self.epoch.fetch_add(1, Release) + 1;
+        let epoch = self.epoch.fetch_add(1, SeqCst) + 1;
+        if self.sleeping.load(SeqCst) != 0 {
+            for h in helpers {
+                h.unpark();
+            }
+            #[cfg(test)]
+            TEAMS.with(|c| c.set((c.get().0 + 1, c.get().1)));
+        }
         self.work(0);
         self.closed.store(epoch, SeqCst);
-        while self.active.load(SeqCst) != 0 {
-            std::hint::spin_loop();
-        }
+        *stalls += usize::from(self.wait());
         let low = |pick: fn(&Finds) -> &AtomicUsize| {
             self.finds
                 .iter()
@@ -1769,13 +1972,12 @@ impl DoubleArrayIndex {
             keys.sort_unstable_by(|a, b| a.as_ref().cmp(b.as_ref()));
             keys.dedup_by(|a, b| a.as_ref() == b.as_ref());
         }
-        let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        Self::build_ranked(&keys, threads)
+        Self::build_ranked(&keys, None)
     }
 
     /// `keys` sorted and distinct; a key's id is its position. `threads` changes how long the
-    /// placement takes, never what it places.
-    fn build_ranked<S: AsRef<str>>(keys: &[S], threads: usize) -> Result<Self, IndexError> {
+    /// placement takes, never what it places: `None` for as many as suit this machine.
+    fn build_ranked<S: AsRef<str>>(keys: &[S], threads: Option<usize>) -> Result<Self, IndexError> {
         let n = keys.len();
         if n > MAX_KEYS {
             return Err(IndexError::Build(
@@ -2595,42 +2797,54 @@ mod tests {
     /// and so does every thread count, by the team and by the pipeline, in either copy.
     #[test]
     fn every_instruction_set_and_thread_count_places_alike() {
+        // On a busy machine the team disbands within a few rows, and the serial search, which it
+        // repeats, places the rest: kept together, it places every row.
+        FAULT.with(|f| {
+            f.set(Fault {
+                patient: true,
+                ..Fault::NONE
+            });
+        });
         let (t, max_label) = wide_trie();
-        let want = place_with(&t, max_label, 1, false, TEAM).unwrap();
-        assert_eq!(place(&t, max_label, 1).unwrap(), want);
+        let want = place_with(&t, max_label, Some(1), false, TEAM).unwrap();
+        assert_eq!(place(&t, max_label, Some(1)).unwrap(), want);
         for threads in [2, 3, 8] {
             assert_eq!(
-                place(&t, max_label, threads).unwrap(),
+                place(&t, max_label, Some(threads)).unwrap(),
                 want,
                 "{threads} threads"
             );
             for team in [true, false] {
                 for avx2 in [false, true] {
                     assert_eq!(
-                        place_with(&t, max_label, threads, avx2, team).unwrap(),
+                        place_with(&t, max_label, Some(threads), avx2, team).unwrap(),
                         want,
                         "{threads} threads, team {team}, AVX2 {avx2}"
                     );
                 }
             }
         }
+        assert_eq!(TEAMS.with(std::cell::Cell::get).1, 0, "teams disbanded");
     }
 
-    /// What `place_with` over `t` with 8 threads did on a thread of its own, `fault` injected:
-    /// `Some(true)` if it placed, `None` if it panicked; this panics if it is still running after
-    /// five minutes, that is if it hung.
+    /// The bases a placement gave, `None` if it refused, and its thread's [`TEAMS`].
+    type Placed = (Option<Vec<u32>>, (usize, usize));
+
+    /// What `place_with` over `t` with 8 threads placed on a thread of its own, `fault` injected;
+    /// `None` if it panicked. This panics if it is still running after five minutes, that is if it
+    /// hung.
     fn placed_with_fault(
         t: &std::sync::Arc<Trie>,
         max_label: usize,
         team: bool,
         fault: Fault,
-    ) -> Option<bool> {
+    ) -> Option<Placed> {
         let (tx, rx) = std::sync::mpsc::channel();
         let t = std::sync::Arc::clone(t);
         std::thread::spawn(move || {
             FAULT.with(|f| f.set(fault));
-            let placed = place_with(&t, max_label, 8, false, team).is_ok();
-            tx.send(placed).ok();
+            let placed = place_with(&t, max_label, Some(8), false, team).ok();
+            tx.send((placed, TEAMS.with(std::cell::Cell::get))).ok();
         });
         match rx.recv_timeout(std::time::Duration::from_secs(300)) {
             Ok(placed) => Some(placed),
@@ -2650,7 +2864,7 @@ mod tests {
         for team in [false, true] {
             let fault = Fault {
                 refuse: 3,
-                panic: 0,
+                ..Fault::NONE
             };
             assert_eq!(placed_with_fault(&t, max_label, team, fault), None);
         }
@@ -2663,10 +2877,77 @@ mod tests {
         let (t, max_label) = wide_trie();
         let t = std::sync::Arc::new(t);
         let fault = Fault {
-            refuse: 0,
             panic: 1,
+            ..Fault::NONE
         };
-        assert_ne!(placed_with_fault(&t, max_label, true, fault), Some(false));
+        assert!(!matches!(
+            placed_with_fault(&t, max_label, true, fault),
+            Some((None, _))
+        ));
+    }
+
+    /// A helper the OS keeps putting aside inside a job holds up every row it searches, until the
+    /// team disbands; the serial search places the rest, alike.
+    #[test]
+    fn a_team_whose_helper_keeps_stalling_disbands_and_places_alike() {
+        let (t, max_label) = wide_trie();
+        let want = place_with(&t, max_label, Some(1), false, true).unwrap();
+        let t = std::sync::Arc::new(t);
+        let fault = Fault {
+            stall: 2,
+            ..Fault::NONE
+        };
+        let (placed, (_, disbanded)) = placed_with_fault(&t, max_label, true, fault).unwrap();
+        assert_eq!(placed.unwrap(), want);
+        assert_eq!(disbanded, 1);
+    }
+
+    /// Helpers park while the calling thread goes on alone for long, and the next job wakes them:
+    /// the placement ends, alike.
+    #[test]
+    fn parked_helpers_wake_for_the_next_job_and_place_alike() {
+        let (t, max_label) = wide_trie();
+        let want = place_with(&t, max_label, Some(1), false, true).unwrap();
+        let t = std::sync::Arc::new(t);
+        let fault = Fault {
+            pause: 3,
+            ..Fault::NONE
+        };
+        let (placed, (woken, _)) = placed_with_fault(&t, max_label, true, fault).unwrap();
+        assert_eq!(placed.unwrap(), want);
+        assert!(woken >= 3, "{woken} jobs woke parked helpers");
+    }
+
+    #[test]
+    fn placement_takes_a_thread_a_core_but_one_and_at_most_eight() {
+        for (cores, threads) in [
+            (0, 1),
+            (1, 1),
+            (2, 1),
+            (3, 2),
+            (4, 3),
+            (8, 7),
+            (9, 8),
+            (16, 8),
+            (64, 8),
+        ] {
+            assert_eq!(placement_threads(cores), threads, "{cores} cores");
+        }
+    }
+
+    #[test]
+    fn the_cores_counted_are_among_the_cpus_this_thread_may_use() {
+        let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let cores = physical_cores();
+        assert!((1..=cpus).contains(&cores), "{cores} cores of {cpus} CPUs");
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(cpu_list("0-3,8,10-11\n"), Some(vec![0, 1, 2, 3, 8, 10, 11]));
+            assert_eq!(cpu_list("5"), Some(vec![5]));
+            for bad in ["", "3-1", "1,", "a", "-1", "0-65536"] {
+                assert_eq!(cpu_list(bad), None, "{bad:?}");
+            }
+        }
     }
 
     /// The row the crafted states below place: labels 1, 2 and 3, of an alphabet of 4.
@@ -2848,7 +3129,7 @@ mod tests {
         sorted.dedup();
         // On one thread: a search counts its rounds on the thread it runs on.
         WORK.with(|w| w.set((0, 0)));
-        let idx = DoubleArrayIndex::build_ranked(&sorted, 1).unwrap();
+        let idx = DoubleArrayIndex::build_ranked(&sorted, Some(1)).unwrap();
         let (rows, rounds) = WORK.with(std::cell::Cell::get);
         let bound = (WINDOW / 64 / CHUNK + 2) as f64;
         assert!(
