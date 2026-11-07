@@ -1378,10 +1378,11 @@ impl Drop for Stop<'_> {
 
 /// A fault a test injects into the parallel placements the thread that sets it runs: helper
 /// `refuse` (1 and up) does not start, as `Scope::spawn` panics when the OS refuses a thread, team
-/// helper `panic` panics inside its first open job, and team helper `stall` sleeps inside every job
-/// it searches, as one the OS puts aside there does. 0 for none. And the calling thread waits for
-/// every team helper to park before each of the team's first `pause` rows; a `patient` team never
-/// disbands.
+/// helper `panic` panics inside its first open job, and team helper `stall` sleeps inside every
+/// job, as one the OS puts aside there does — the calling thread closes no job before that helper
+/// has joined it, so its stalls do not depend on when the OS runs it. 0 for none. And the calling
+/// thread waits for every team helper to park before each of the team's first `pause` rows; a
+/// `patient` team never disbands.
 #[cfg(test)]
 #[derive(Clone, Copy)]
 struct Fault {
@@ -1497,11 +1498,14 @@ struct Team<'a> {
     quit: AtomicBool,
     finds: Vec<Finds>,
     /// The helpers a test has panic inside its first open job, and sleep inside every job, 0 for
-    /// none; the rows before which the calling thread waits for every helper to park.
+    /// none; the last job the sleeping one joined; the rows before which the calling thread waits
+    /// for every helper to park.
     #[cfg(test)]
     panics: usize,
     #[cfg(test)]
     stalls: usize,
+    #[cfg(test)]
+    joined: AtomicUsize,
     #[cfg(test)]
     pauses: usize,
 }
@@ -1584,6 +1588,8 @@ impl<'a> Team<'a> {
             panics: fault().panic,
             #[cfg(test)]
             stalls: fault().stall,
+            #[cfg(test)]
+            joined: AtomicUsize::new(0),
             #[cfg(test)]
             pauses: fault().pause,
         };
@@ -1682,6 +1688,7 @@ impl<'a> Team<'a> {
                 assert_ne!(self.panics, slot, "helper {slot} failed inside a job");
                 #[cfg(test)]
                 if self.stalls == slot {
+                    self.joined.store(seen, SeqCst);
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
                 self.work(slot);
@@ -1830,6 +1837,10 @@ impl<'a> Team<'a> {
             TEAMS.with(|c| c.set((c.get().0 + 1, c.get().1)));
         }
         self.work(0);
+        #[cfg(test)]
+        while self.stalls != 0 && self.joined.load(SeqCst) < epoch {
+            std::thread::yield_now();
+        }
         self.closed.store(epoch, SeqCst);
         *stalls += usize::from(self.wait());
         let low = |pick: fn(&Finds) -> &AtomicUsize| {
