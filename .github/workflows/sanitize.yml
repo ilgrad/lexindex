@@ -78,6 +78,16 @@ jobs:
         run: |
           cargo +nightly miri test --no-default-features --lib \
             double_array::tests::agrees_with_string_index
+      # The parallel placement's threads share one state through atomics and `UnsafeCell`s; Miri's
+      # race detector and weak-memory model check every thread count, the team and the pipeline, on
+      # a trie small enough to interpret (the full-size test ran 4 h and did not finish); 129 s
+      # measured, 16 schedules clean.
+      - name: cargo miri test (the double array's parallel placement)
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation
+        run: |
+          cargo +nightly miri test --no-default-features --lib \
+            double_array::tests::a_small_trie_placed_in_parallel_places_alike
       # The C ABI's `unsafe` blocks read and write what a C caller's pointers name. Under Miri the
       # test calls through the module's own types (`lexindex::capi_miri`): the copies of the
       # header's enums it uses everywhere else are, to Miri, a call with the wrong types.

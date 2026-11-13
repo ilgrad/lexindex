@@ -1105,8 +1105,11 @@ fn place_with(
         base: vec![0; t.label.len()],
     };
     let mut rel = Vec::new();
+    let narrow = wide < PARALLEL_ROWS || max_label < PARALLEL_LABELS;
+    #[cfg(test)]
+    let narrow = narrow && !fault().any_width;
     let threads = match threads {
-        _ if wide < PARALLEL_ROWS || max_label < PARALLEL_LABELS => 1,
+        _ if narrow => 1,
         Some(threads) => threads.min(MAX_THREADS),
         None => placement_threads(physical_cores()),
     };
@@ -1382,7 +1385,8 @@ impl Drop for Stop<'_> {
 /// job, as one the OS puts aside there does — the calling thread closes no job before that helper
 /// has joined it, so its stalls do not depend on when the OS runs it. 0 for none. And the calling
 /// thread waits for every team helper to park before each of the team's first `pause` rows; a
-/// `patient` team never disbands.
+/// `patient` team never disbands. With `any_width` a trie of any width and alphabet is placed in
+/// parallel, so that one small enough for Miri is.
 #[cfg(test)]
 #[derive(Clone, Copy)]
 struct Fault {
@@ -1391,6 +1395,7 @@ struct Fault {
     stall: usize,
     pause: usize,
     patient: bool,
+    any_width: bool,
 }
 
 #[cfg(test)]
@@ -1401,6 +1406,7 @@ impl Fault {
         stall: 0,
         pause: 0,
         patient: false,
+        any_width: false,
     };
 }
 
@@ -2761,6 +2767,16 @@ mod tests {
     /// hundreds; and keys of three under 4 096 two-character prefixes, so that there are rows of a
     /// few children enough for the placement to run in parallel.
     fn wide_trie() -> (Trie, usize) {
+        let (t, max_label) = skewed_trie(20_000, 2048, 64);
+        let wide = (1..t.label.len()).filter(|&v| t.kids(v).len() > 1).count();
+        assert!(wide >= PARALLEL_ROWS, "{wide} wide rows");
+        assert!(max_label >= PARALLEL_LABELS, "{max_label} labels");
+        (t, max_label)
+    }
+
+    /// The trie over `n` keys of one to four characters drawn from `alphabet`, skewed, and `n` of
+    /// three under `prefixes`² two-character prefixes; and its alphabet's size.
+    fn skewed_trie(n: usize, alphabet: u64, prefixes: u64) -> (Trie, usize) {
         let mut x = 0x9E37_79B9_7F4A_7C15u64;
         let mut next = move || {
             x ^= x << 13;
@@ -2769,16 +2785,16 @@ mod tests {
             x
         };
         let char = |c: u64| char::from_u32(0x4E00 + c as u32).unwrap();
-        let mut keys: Vec<String> = (0..20_000)
+        let mut keys: Vec<String> = (0..n)
             .map(|_| {
                 let len = 1 + next() % 4;
                 (0..len)
-                    .map(|_| char((next() % 2048).min(next() % 2048)))
+                    .map(|_| char((next() % alphabet).min(next() % alphabet)))
                     .collect()
             })
             .collect();
-        keys.extend((0..20_000).map(|_| {
-            [next() % 64, next() % 64, next() % 2048]
+        keys.extend((0..n).map(|_| {
+            [next() % prefixes, next() % prefixes, next() % alphabet]
                 .map(char)
                 .iter()
                 .collect()
@@ -2797,11 +2813,7 @@ mod tests {
             );
         }
         starts.push(labels.len());
-        let t = Trie::build(&labels, &starts, 0);
-        let wide = (1..t.label.len()).filter(|&v| t.kids(v).len() > 1).count();
-        assert!(wide >= PARALLEL_ROWS, "{wide} wide rows");
-        assert!(chars.len() >= PARALLEL_LABELS, "{} labels", chars.len());
-        (t, chars.len())
+        (Trie::build(&labels, &starts, 0), chars.len())
     }
 
     /// `place` takes the AVX2 copy where the CPU has one; the baseline copy places every row alike,
@@ -2836,6 +2848,38 @@ mod tests {
             }
         }
         assert_eq!(TEAMS.with(std::cell::Cell::get).1, 0, "teams disbanded");
+    }
+
+    /// As [`every_instruction_set_and_thread_count_places_alike`], over a trie small enough for
+    /// Miri, placed in parallel all the same: every thread count places it as one thread does, by
+    /// the team and by the pipeline, the team kept together and left to disband — under an
+    /// interpreter its helpers stall.
+    #[test]
+    fn a_small_trie_placed_in_parallel_places_alike() {
+        let (t, max_label) = skewed_trie(150, 48, 6);
+        let team_rows = (1..t.label.len())
+            .filter(|&v| t.kids(v).len() >= TEAM_MIN)
+            .count();
+        assert!(team_rows >= 16, "{team_rows} rows for the team");
+        let want = place_with(&t, max_label, Some(1), false, TEAM).unwrap();
+        for patient in [true, false] {
+            FAULT.with(|f| {
+                f.set(Fault {
+                    patient,
+                    any_width: true,
+                    ..Fault::NONE
+                });
+            });
+            for threads in [2, 3, 8] {
+                for team in [true, false] {
+                    assert_eq!(
+                        place_with(&t, max_label, Some(threads), false, team).unwrap(),
+                        want,
+                        "{threads} threads, team {team}, patient {patient}"
+                    );
+                }
+            }
+        }
     }
 
     /// The bases a placement gave, `None` if it refused, and its thread's [`TEAMS`].
