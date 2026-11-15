@@ -43,7 +43,8 @@ pub struct BlobInfo {
     /// The minimal perfect hash's region, for the kinds that hold one; `8 * mph_bytes / keys` is
     /// its bits per key.
     pub mph_bytes: Option<u64>,
-    /// `PerfectHashIndex`: the key arena; `CompactHashIndex`: the fingerprint table;
+    /// `PerfectHashIndex`: the key arena, with the ranks of a `BMPA` blob's sorted ids but not
+    /// the rank -> slot table after it; `CompactHashIndex`: the fingerprint table;
     /// `DictIndex`: the head keys and the front-coded block data; `HashedDictIndex`: the rank
     /// table, the dictionary being the blob less that, the perfect hash and the side table;
     /// `DoubleArrayIndex`: the slot array, eight bytes a slot, the rest being the header and the
@@ -205,6 +206,25 @@ fn parse(w: &mut Window, nested: bool) -> Result<BlobInfo, IndexError> {
             i.mph_bytes = Some(mph);
             i.side_entries = Some(side);
             i.arena_bytes = Some(rest(bytes, [36, mph, side * 12])?);
+            Ok(i)
+        }
+        b"BMPA" => {
+            // `[magic 4][n u64][mph_len u64][side_len u32][flags u8][rank_bytes u8][0 u16]
+            // [payload u64][check u32]`, then the perfect hash, the arena, the rank -> slot table
+            // where flag 4 keeps one -- ceil(log2 n) bits a key and 7 bytes of padding -- and the
+            // side table.
+            w.bytes(0, 40)?;
+            let (n, mph, side) = (w.u64(4)?, w.u64(12)?, u64::from(w.u32(20)?));
+            let inverse = if w.bytes(24, 1)?[0] & 4 != 0 {
+                let bits = u64::from(u64::BITS - (n.max(2) - 1).leading_zeros());
+                n.checked_mul(bits).ok_or(TRUNCATED)?.div_ceil(8) + 7
+            } else {
+                0
+            };
+            let mut i = info(BlobKind::PerfectHashIndex, format, bytes, n);
+            i.mph_bytes = Some(mph);
+            i.side_entries = Some(side);
+            i.arena_bytes = Some(rest(bytes, [40, mph, inverse, side * 12])?);
             Ok(i)
         }
         b"BCH9" => {
@@ -585,6 +605,33 @@ mod tests {
             i.arena_bytes.unwrap() >= 300 * 8,
             "the arena holds every key"
         );
+        let plain = i.arena_bytes.unwrap();
+
+        // Sorted ids: two rank bytes a key in the arena, and 9 bits a key of rank -> slot table
+        // after it, or none.
+        let sorted = crate::PerfectHashOptions::new().with_sorted_ids(true);
+        for (options, table) in [
+            (sorted, (300 * 9u64).div_ceil(8) + 7),
+            (sorted.with_key_lookup(false), 0),
+        ] {
+            let blob = crate::PerfectHashIndex::build_with_options(keys(), options)
+                .unwrap()
+                .to_bytes()
+                .unwrap();
+            let i = inspect(&blob).unwrap();
+            assert_eq!(
+                (i.kind, i.format.as_str(), i.keys),
+                (BlobKind::PerfectHashIndex, "BMPA", Some(300))
+            );
+            assert_eq!(
+                40 + i.mph_bytes.unwrap()
+                    + i.arena_bytes.unwrap()
+                    + table
+                    + 12 * i.side_entries.unwrap(),
+                i.bytes
+            );
+            assert!(i.arena_bytes.unwrap() >= plain + 300, "keys and ranks");
+        }
 
         let blob = crate::CompactHashIndex::build_bits(keys(), 16)
             .unwrap()

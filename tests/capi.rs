@@ -424,6 +424,39 @@ fn a_hashed_dict_blob_answers_at_its_own_width() {
     }
 }
 
+/// A perfect hash built with sorted ids in Rust opens as one more `PerfectHashIndex`: the ids are
+/// the keys' ranks, and `key` reads them back, or answers not found where the build left the
+/// table out. Building with options is not offered here.
+#[test]
+fn a_perfect_hash_with_sorted_ids_answers_ranks() {
+    let sorted = lexindex::PerfectHashOptions::new()
+        .with_sorted_ids(true)
+        .with_hash(lexindex::HashRevision::Own);
+    for options in [sorted, sorted.with_key_lookup(false)] {
+        let rust = lexindex::PerfectHashIndex::build_with_options(FRUIT, options).unwrap();
+        let bytes = rust.to_bytes().unwrap();
+        let mut index = ptr::null_mut();
+        assert_eq!(
+            unsafe { lexindex_index_from_bytes(bytes.as_ptr(), bytes.len(), &mut index) },
+            LexindexStatus::Ok,
+            "{}",
+            message()
+        );
+        assert_eq!(kind_of(index), LexindexKind::Perfect);
+        assert_eq!(ids(index, &FRUIT).unwrap(), [0, 1, 2, 3]);
+        let (status, got, len) = key(index, 2, 64);
+        if options.key_lookup {
+            assert_eq!(
+                (status, &got[..len]),
+                (LexindexStatus::Ok, FRUIT[2].as_bytes())
+            );
+        } else {
+            assert_eq!(status, LexindexStatus::NotFound);
+        }
+        free(index);
+    }
+}
+
 #[test]
 fn garbage_is_a_format_error() {
     let mut out = ptr::null_mut();

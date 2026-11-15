@@ -107,8 +107,8 @@ pub trait OverlayKeys: OverlayBase + Sized {
     fn rebuild(keys: Vec<String>) -> Result<Self, IndexError>;
 
     /// [`rebuild`](Self::rebuild) in this base's own configuration, for a base whose build has
-    /// options: a `PerfectHashIndex` built with fingerprints comes out of a compaction with them.
-    /// The default is `rebuild` itself.
+    /// options: a `PerfectHashIndex` comes out of a compaction with the options it was built with,
+    /// sorted ids and fingerprints among them. The default is `rebuild` itself.
     fn rebuild_like(&self, keys: Vec<String>) -> Result<Self, IndexError> {
         Self::rebuild(keys)
     }
@@ -681,15 +681,12 @@ impl OverlayKeys for crate::PerfectHashIndex {
     }
 
     fn rebuild_like(&self, keys: Vec<String>) -> Result<Self, IndexError> {
-        if self.has_fingerprints() {
-            Self::build_with_fingerprints(keys)
-        } else {
-            Self::build(keys)
-        }
+        Self::build_with_options(keys, compactable(self)?)
     }
 
     /// The streaming builder replays its source twice, and this one is replayable: the arena in
-    /// id order, skipping the retired, then the additions.
+    /// id order, skipping the retired, then the additions. With sorted ids that order is the keys'
+    /// own, and the sorted additions merge into it, since the builder takes such a source sorted.
     #[cfg(feature = "mmap")]
     fn rebuild_to_file(
         &self,
@@ -697,18 +694,37 @@ impl OverlayKeys for crate::PerfectHashIndex {
         additions: &[&str],
         path: &std::path::Path,
     ) -> Result<usize, IndexError> {
+        let options = compactable(self)?;
         let n = self.len() as u64;
-        let source = || {
+        let base = move || {
             (0..n)
-                .filter(|&id| live(id))
-                .filter_map(|id| self.key(id as u32))
-                .chain(additions.iter().copied())
+                .filter(move |&id| live(id))
+                .filter_map(move |id| self.key(id as u32))
         };
-        if self.has_fingerprints() {
-            Self::build_to_file_with_fingerprints(path, source)
+        if options.sorted_ids {
+            let mut added = additions.to_vec();
+            added.sort_unstable();
+            let source = || merge_sorted(base().map(str::to_owned), added.iter().copied());
+            Self::build_to_file_with_options(path, source, options)
         } else {
-            Self::build_to_file(path, source)
+            let source = || base().chain(additions.iter().copied());
+            Self::build_to_file_with_options(path, source, options)
         }
+    }
+}
+
+/// The options a compaction of `base` rebuilds with: its own, refused where it keeps no id → key
+/// table, since its keys could not be read back out of it.
+#[cfg(feature = "mph")]
+fn compactable(base: &crate::PerfectHashIndex) -> Result<crate::PerfectHashOptions, IndexError> {
+    let options = base.options();
+    if options.key_lookup {
+        Ok(options)
+    } else {
+        Err(IndexError::Build(
+            "overlay: a PerfectHashIndex built without key_lookup cannot give its keys back to a \
+             compaction",
+        ))
     }
 }
 
@@ -2120,5 +2136,59 @@ mod tests {
         }
         let plain = Overlay::new(crate::PerfectHashIndex::build(["a"]).unwrap());
         assert!(!plain.compact().unwrap().base().has_fingerprints());
+    }
+
+    /// A base with sorted ids compacts to one whose ids are the ranks of the live keys, in memory
+    /// and to a file, which merges the sorted additions into the base's own order; a base without
+    /// its id → key table is refused, rather than compacted to its additions alone.
+    #[cfg(feature = "mph")]
+    #[test]
+    fn compaction_keeps_sorted_ids_sorted() {
+        use crate::{HashRevision, PerfectHashIndex, PerfectHashOptions};
+        let options = PerfectHashOptions::new()
+            .with_sorted_ids(true)
+            .with_hash(HashRevision::Own);
+        let base = PerfectHashIndex::build_with_options(["b", "d", "f", "h"], options).unwrap();
+        let mut ov = Overlay::new(base);
+        for key in ["g", "a", "e"] {
+            ov.add(key);
+        }
+        assert!(ov.remove("d"));
+        let live = ["a", "b", "e", "f", "g", "h"];
+        let ranked = |index: &PerfectHashIndex| {
+            assert_eq!(index.options(), options);
+            for (rank, key) in live.iter().enumerate() {
+                assert_eq!(index.id(key), Some(rank as u32), "{key}");
+                assert_eq!(index.key(rank as u32), Some(*key));
+            }
+            assert_eq!(index.id("d"), None);
+        };
+        #[cfg(all(feature = "mmap", not(miri)))]
+        {
+            let dir =
+                std::env::temp_dir().join(format!("lexindex-ovl-rank-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("base.bmp");
+            assert_eq!(ov.compact_to_file(&path).unwrap(), live.len());
+            ranked(&PerfectHashIndex::load(&path).unwrap());
+            std::fs::remove_dir_all(&dir).ok();
+        }
+        ranked(ov.compact().unwrap().base());
+
+        let keyless = options.with_key_lookup(false);
+        let mut ov =
+            Overlay::new(PerfectHashIndex::build_with_options(["b", "d"], keyless).unwrap());
+        ov.add("a");
+        #[cfg(all(feature = "mmap", not(miri)))]
+        {
+            let path =
+                std::env::temp_dir().join(format!("lexindex-ovl-nokey-{}", std::process::id()));
+            assert!(matches!(
+                ov.compact_to_file(&path),
+                Err(IndexError::Build(_))
+            ));
+            assert!(!path.exists());
+        }
+        assert!(matches!(ov.compact(), Err(IndexError::Build(_))));
     }
 }

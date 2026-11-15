@@ -64,7 +64,8 @@ options (`--name value` or `--name=value`):
                  measurement of yours
   --index NAME   auto (default), dict, string, compact, closed, perfect, hashed,
                  double-array. hashed is HashedDictIndex with no fingerprint, so exact;
-                 it and double-array hold the corpus to build
+                 it and double-array hold the corpus to build. perfect under --ordered
+                 numbers the keys in sorted order and holds the corpus to build too
   --block SPEC   keys per DictIndex block, with `--index dict`: 1..=1024, or one of
                  fast / balanced / compact (128 in microblocks of 8 / 256 / 1024)
   --labels       with `--index dict`: also try a dictionary of the corpus's trie labels
@@ -490,8 +491,11 @@ fn cmd_build(cmd: &Cmd, stdin: &mut dyn BufRead, err: &mut dyn Write) -> Result<
         }
         Choice::Auto => None,
     };
+    // Sorted ids rank the keys, which the perfect hash's file build takes in order rather than
+    // sorting a file it never holds.
+    let sorted_ids = cmd.needs.ordered;
     if let Some((kind, block)) = decided {
-        if big.is_some() && can_stream(kind) {
+        if big.is_some() && can_stream(kind, sorted_ids) {
             let src = Source::new(path);
             let n = stream_to_file(kind, &src, dest, block, cmd.labels)?;
             note_blank(path, src.blank.get(), err)?;
@@ -513,7 +517,7 @@ fn cmd_build(cmd: &Cmd, stdin: &mut dyn BufRead, err: &mut dyn Write) -> Result<
             (best.kind, priced_layout(&best))
         }
     };
-    let n = build_and_save(kind, &keys, dest, block, cmd.labels)?;
+    let n = build_and_save(kind, &keys, dest, block, cmd.labels, sorted_ids)?;
     note_written(kind.name(), n, dest, err)
 }
 
@@ -548,12 +552,12 @@ fn note_written(name: &str, n: usize, dest: &Path, err: &mut dyn Write) -> Resul
 
 /// Whether `kind` has a streaming builder in this build. Where it does not, `build` falls back to
 /// reading the corpus, which either works or fails with its own message about the missing feature.
-fn can_stream(kind: Kind) -> bool {
+fn can_stream(kind: Kind, sorted_ids: bool) -> bool {
     match kind {
         Kind::Dict | Kind::String => true,
         Kind::Compact | Kind::Closed => cfg!(feature = "mph"),
         // Its file build fills the arena through a mapping.
-        Kind::Perfect => cfg!(all(feature = "mph", feature = "mmap")),
+        Kind::Perfect => !sorted_ids && cfg!(all(feature = "mph", feature = "mmap")),
         _ => false,
     }
 }
@@ -683,6 +687,7 @@ fn build_and_save(
     dest: &Path,
     block: Option<DictLayout>,
     labels: bool,
+    #[cfg_attr(not(feature = "mph"), allow(unused_variables))] sorted_ids: bool,
 ) -> Result<usize, Fail> {
     let layout = block.unwrap_or_default();
     let n = match kind {
@@ -723,7 +728,9 @@ fn build_and_save(
         }
         #[cfg(feature = "mph")]
         Kind::Perfect => {
-            let index = PerfectHashIndex::build(keys)?;
+            // What `plan` prices the row at under `--ordered`.
+            let options = lexindex::PerfectHashOptions::new().with_sorted_ids(sorted_ids);
+            let index = PerfectHashIndex::build_with_options(keys, options)?;
             index.save(dest)?;
             index.len()
         }
@@ -786,6 +793,12 @@ fn cmd_dump(cmd: &Cmd, out: &mut dyn Write) -> Result<(), Fail> {
         #[cfg(feature = "mph")]
         BlobKind::PerfectHashIndex => {
             let index = PerfectHashIndex::load(path)?;
+            if !index.options().key_lookup {
+                return Err(Fail::Failed(format!(
+                    "{path}: a PerfectHashIndex built without key lookup answers no id -> key, so \
+                     it cannot be dumped; keep the key list it was built from"
+                )));
+            }
             for id in 0..index.len() as u32 {
                 let key = index
                     .key(id)
@@ -1890,6 +1903,53 @@ mod tests {
                 "{index}: dump | build did not reproduce the blob"
             );
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `--ordered` makes the perfect hash number its keys in sorted order, which `plan` priced:
+    /// streamed or not, the blob is the one the library writes, and it dumps sorted. One built
+    /// without its id -> key table is refused by name.
+    #[cfg(feature = "mph")]
+    #[test]
+    fn an_ordered_perfect_hash_has_sorted_ids() {
+        let dir = tmpdir();
+        let text = corpus(300);
+        let keys = keys_file(&dir, &text);
+        let mut sorted: Vec<&str> = text.lines().collect();
+        sorted.sort_unstable();
+        let options = lexindex::PerfectHashOptions::new().with_sorted_ids(true);
+        let want = PerfectHashIndex::build_with_options(&sorted, options)
+            .unwrap()
+            .to_bytes()
+            .unwrap();
+        for stream in ["never", "always"] {
+            let blob = dir.join(format!("ordered-{stream}.bmp"));
+            let dest = blob.to_str().unwrap();
+            let args = [
+                "build",
+                &keys,
+                dest,
+                "--index",
+                "perfect",
+                "--ordered",
+                "--stream",
+                stream,
+            ];
+            let (code, _, err) = go(&args, "");
+            assert_eq!(code, 0, "{err}");
+            assert_eq!(std::fs::read(&blob).unwrap(), want, "{stream}");
+            let (code, out, err) = go(&["dump", dest], "");
+            assert_eq!(code, 0, "{err}");
+            assert_eq!(out.lines().collect::<Vec<_>>(), sorted);
+        }
+        let blob = dir.join("keyless.bmp");
+        PerfectHashIndex::build_with_options(&sorted, options.with_key_lookup(false))
+            .unwrap()
+            .save(&blob)
+            .unwrap();
+        let (code, out, err) = go(&["dump", blob.to_str().unwrap()], "");
+        assert_eq!((code, out.as_str()), (1, ""));
+        assert!(err.contains("without key lookup"), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

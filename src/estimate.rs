@@ -200,7 +200,10 @@ pub enum Kind {
     Compact,
     /// [`ClosedHashIndex`](crate::ClosedHashIndex): the perfect hash and nothing else.
     Closed,
-    /// [`PerfectHashIndex`](crate::PerfectHashIndex): verified membership and reverse, unordered.
+    /// [`PerfectHashIndex`](crate::PerfectHashIndex): verified membership and reverse. Where the
+    /// needs are [`ordered`](Needs::ordered), the row is the build with
+    /// [`sorted_ids`](crate::PerfectHashOptions::sorted_ids): ids in key order and iteration in
+    /// it through `key`, with no prefix or range query.
     Perfect,
     /// [`StringIndex`]: an fst — ordered, prefix, range, fuzzy, subsequence.
     String,
@@ -230,17 +233,18 @@ impl Kind {
     /// assert!(!Kind::Dict.answers(Needs::default().fuzzy()));
     /// ```
     pub fn answers(self, needs: Needs) -> bool {
-        let (reverse, ordered, common_prefix, fuzzy, exact) = match self {
-            Self::Compact => (false, false, false, false, false),
-            Self::Closed => (false, false, false, false, false),
-            Self::Perfect => (true, false, false, false, true),
-            Self::String => (true, true, true, true, true),
-            Self::Dict => (true, true, true, false, true),
-            Self::Hashed => (true, true, true, false, true),
-            Self::DoubleArray => (false, false, true, false, true),
+        let (reverse, ordered, prefix, common_prefix, fuzzy, exact) = match self {
+            Self::Compact => (false, false, false, false, false, false),
+            Self::Closed => (false, false, false, false, false, false),
+            Self::Perfect => (true, true, false, false, false, true),
+            Self::String => (true, true, true, true, true, true),
+            Self::Dict => (true, true, true, true, false, true),
+            Self::Hashed => (true, true, true, true, false, true),
+            Self::DoubleArray => (false, false, false, true, false, true),
         };
         (!needs.reverse || reverse)
-            && (!(needs.ordered || needs.prefix) || ordered)
+            && (!needs.ordered || ordered)
+            && (!needs.prefix || prefix)
             && (!needs.common_prefix || common_prefix)
             && (!needs.fuzzy || fuzzy)
             && (!needs.exact || exact)
@@ -1042,6 +1046,9 @@ impl fmt::Display for Plan {
                     format!(" at block {b} micro {m}")
                 }
                 (Some(b), _) => format!(" at block {b}"),
+                _ if e.kind == Kind::Perfect && self.needs.ordered => {
+                    " with sorted ids, no prefix queries".to_string()
+                }
                 _ => String::new(),
             };
             writeln!(
@@ -1881,10 +1888,15 @@ pub fn plan_for<S: AsRef<str>>(
     let shape = Shape::of(&sorted);
     let candidates = candidates(needs);
     let mut estimates = if sorted.len() <= sample_size() {
-        weigh(&sorted, &shape, &candidates)?
+        weigh(&sorted, &shape, &candidates, needs.ordered)?
     } else {
         let (spread, runs) = draws(&sorted, sample_size());
-        model(&shape, &Sample::of(&spread, &runs, &shape)?, &candidates)
+        model(
+            &shape,
+            &Sample::of(&spread, &runs, &shape)?,
+            &candidates,
+            needs.ordered,
+        )
     };
     rank(
         &mut estimates,
@@ -2000,7 +2012,7 @@ fn plan_file_with(
     let mut estimates = match all {
         Some(keys) => {
             let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
-            weigh(&keys, &shape, &candidates)?
+            weigh(&keys, &shape, &candidates, needs.ordered)?
         }
         None => {
             let (spread, adjacent) = (spread.finish(), adjacent.finish());
@@ -2010,6 +2022,7 @@ fn plan_file_with(
                 &shape,
                 &Sample::of(&spread, &adjacent, &shape)?,
                 &candidates,
+                needs.ordered,
             )
         }
     };
@@ -2147,6 +2160,7 @@ fn weigh(
     keys: &[&str],
     shape: &Shape,
     candidates: &[(Kind, Option<usize>)],
+    #[cfg_attr(not(feature = "mph"), allow(unused_variables))] sorted_ids: bool,
 ) -> Result<Vec<Estimate>, IndexError> {
     let mut out = Vec::with_capacity(candidates.len());
     for &(kind, at) in candidates {
@@ -2174,7 +2188,8 @@ fn weigh(
             ),
             #[cfg(feature = "mph")]
             Kind::Perfect => {
-                let index = PerfectHashIndex::build(keys)?;
+                let options = crate::PerfectHashOptions::new().with_sorted_ids(sorted_ids);
+                let index = PerfectHashIndex::build_with_options(keys, options)?;
                 (index.serialized_len()? as u64, index.mphf_len(), None)
             }
             #[cfg(feature = "mph")]
@@ -2222,7 +2237,12 @@ fn estimate(
 }
 
 /// Price every candidate at `n` from the exact shape and the sample's constants.
-fn model(shape: &Shape, sample: &Sample, candidates: &[(Kind, Option<usize>)]) -> Vec<Estimate> {
+fn model(
+    shape: &Shape,
+    sample: &Sample,
+    candidates: &[(Kind, Option<usize>)],
+    #[cfg_attr(not(feature = "mph"), allow(unused_variables))] sorted_ids: bool,
+) -> Vec<Estimate> {
     candidates
         .iter()
         .filter_map(|&(kind, at)| {
@@ -2246,7 +2266,16 @@ fn model(shape: &Shape, sample: &Sample, candidates: &[(Kind, Option<usize>)]) -
                 #[cfg(feature = "mph")]
                 Kind::Closed => (mphf, 0.0, None),
                 #[cfg(feature = "mph")]
-                Kind::Perfect => (sample.hash_fit.perfect.bytes(shape), mphf, None),
+                Kind::Perfect => {
+                    // Sorted ids: a rank beside each key and the table from rank to slot, each
+                    // `⌈log2 n⌉` bits a key.
+                    let ranks = if sorted_ids {
+                        2.0 * crate::hashed_dict::table_bits(shape.n) as f64 / 8.0
+                    } else {
+                        0.0
+                    };
+                    (sample.hash_fit.perfect.bytes(shape) + ranks, mphf, None)
+                }
                 #[cfg(feature = "mph")]
                 Kind::Hashed => {
                     let block = at.unwrap_or(dict_index::DEFAULT_BLOCK);
@@ -2708,6 +2737,43 @@ mod tests {
         let walk = plan(&keys, Needs::default().common_prefix()).unwrap();
         assert!(has(&walk, Kind::DoubleArray), "a walk is what it is for");
         assert!(!has(&walk, Kind::Perfect));
+    }
+
+    /// `ordered` without a prefix, common-prefix or fuzzy need admits the perfect hash with
+    /// sorted ids, priced as that build — weighed below the sample, the unranked fit and two
+    /// tables of `⌈log2 n⌉` bits a key above it — and the ladder names the build.
+    #[cfg(feature = "mph")]
+    #[test]
+    fn ordered_ids_admit_the_perfect_hash_with_sorted_ids() {
+        let keys = corpus(1_500);
+        let row = |p: &Plan| {
+            p.estimates()
+                .iter()
+                .find(|e| e.kind == Kind::Perfect)
+                .copied()
+        };
+        let ordered = plan(&keys, Needs::default().ordered().reverse()).unwrap();
+        let sorted = crate::PerfectHashOptions::new().with_sorted_ids(true);
+        let ranked = PerfectHashIndex::build_with_options(&keys, sorted).unwrap();
+        let e = row(&ordered).expect("ordered alone admits it");
+        assert!(e.measured);
+        assert_eq!(e.bytes, ranked.serialized_len().unwrap() as u64);
+        assert!(ordered.to_string().contains("with sorted ids"), "{ordered}");
+        let plain = plan(&keys, Needs::default()).unwrap();
+        assert!(row(&plain).unwrap().bytes < e.bytes);
+        assert!(!plain.to_string().contains("sorted ids"), "{plain}");
+        for needs in [
+            Needs::default().prefix(),
+            Needs::default().ordered().prefix(),
+            Needs::default().ordered().common_prefix(),
+            Needs::default().ordered().fuzzy(),
+        ] {
+            assert!(row(&plan(&keys, needs).unwrap()).is_none(), "{needs:?}");
+        }
+        let modelled = with_sample(500, || plan(&keys, Needs::default().ordered()).unwrap());
+        let unranked = with_sample(500, || plan(&keys, Needs::default()).unwrap());
+        let tables = row(&modelled).unwrap().bytes - row(&unranked).unwrap().bytes;
+        assert!(tables.abs_diff(2 * 1_500 * 11 / 8) <= 1, "{tables}");
     }
 
     /// A corpus past what a double array holds has no such row. The run draw of a corpus of long
