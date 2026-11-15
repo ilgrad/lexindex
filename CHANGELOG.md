@@ -83,10 +83,14 @@ All notable changes to this project are documented here. The format follows
   identifiers 5.055 → 4.931, domains 4.345 → 4.239, PyPI names 3.998 → 3.903, Russian and Chinese
   titles −2.4 and −2.5 %; the word list, DNA, decimal ids, UUIDs and random keys keep their blob.
   A lookup moved by −0.5…+0.8 % of its instructions (`id`) and −0.4…+0.2 % (`key_into`), and a
-  build by +1.4…+2.9 %, counted and not yet timed. The format is the same and so is every id: 5.0
-  reads the new blobs, and the golden blobs, too small for the miner, are unchanged. The labelled
-  half of `labels=True` keeps 5.0's factor, under which paths, English titles and URLs come out
-  smallest, so its labelled blobs are 5.0's byte for byte.
+  plain build by +1.4…+2.9 %, counted and not yet timed. The format is the same and so is every
+  id: 5.0 reads the new blobs, and the golden blobs, too small for the miner, are unchanged. The
+  labelled half of `labels=True` keeps 5.0's factor, under which paths, English titles and URLs
+  come out smallest, so its labelled blobs are 5.0's byte for byte. A `labels=True` build
+  therefore mines its phrases twice, once at each factor: on six text corpora at a million keys
+  and block 1024 the in-memory build runs 2.0–3.4 % fewer instructions than 5.0's (its two halves
+  now share one set of shard tables) and the streamed one, `build_to_file_with`, 9.8–13.9 % more,
+  counted and not yet timed.
 
 - **Python's batch lookups take no reference per key.** `ids_of`, `ids_of_bytes` and `ids_into`
   held each key through a `PyBackedStr`, one reference taken through the list's iterator and one
