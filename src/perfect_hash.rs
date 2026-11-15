@@ -3383,16 +3383,24 @@ mod revision_tests {
     }
 
     /// A mapped load checks no payload, so every byte past the header is flipped and loaded that
-    /// way: whatever loads answers ids below `n` and never reads outside a section.
+    /// way: whatever loads answers ids below `n` and never reads outside a section. Over a key set
+    /// that keeps the blocked layout and one that merges, since each reads its rank its own way.
     #[test]
     fn a_crafted_bmpa_blob_never_answers_past_n() {
-        let keys: Vec<String> = (0..200).map(|i| format!("key-{i:04}")).collect();
-        let n = keys.len();
-        for bits in [1 | 2 | 8, 1 | 2 | 4, 1 | 8, 8 | 4] {
-            let blob = PerfectHashIndex::build_with_options(&keys, options_of(bits))
-                .unwrap()
-                .to_bytes()
-                .unwrap();
+        let blocked: Vec<String> = (0..200).map(|i| format!("key-{i:04}")).collect();
+        let merged: Vec<String> = (0..200).map(|i| (i * 7).to_string()).collect();
+        for (keys, bits, layout) in [
+            (&blocked, 1 | 2 | 8, 0x11),
+            (&blocked, 1 | 2 | 4, 0x11),
+            (&blocked, 1 | 8, 0x11),
+            (&blocked, 8 | 4, 0x11),
+            (&merged, 1 | 2 | 8, 0x13),
+            (&merged, 1 | 4, 0x13),
+        ] {
+            let n = keys.len();
+            let built = PerfectHashIndex::build_with_options(keys, options_of(bits)).unwrap();
+            assert_eq!(built.arena.tag() & 0x3f, layout, "{bits}");
+            let blob = built.to_bytes().unwrap();
             for at in HEADER_VA..blob.len() {
                 for flip in [0x01, 0xff] {
                     let mut bad = blob.clone();
