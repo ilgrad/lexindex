@@ -4,6 +4,35 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`PerfectHashIndex` numbers its keys in sorted order on request, and writes a `BMPA` blob for
+  it.** `PerfectHashOptions` (`#[non_exhaustive]`, with a `Default`) goes to
+  `PerfectHashIndex::build_with_options` and `build_to_file_with_options`; in Python, keyword
+  arguments `sorted_ids=`, `key_lookup=` and `hash_revision=` on the constructor and on
+  `build_to_file`, and `has_sorted_ids()`. With `sorted_ids` a key's id is its rank, as
+  `StringIndex` gives it: the rank is stored beside the key, in the fewest whole bytes that hold
+  `n − 1` in a blocked arena and a `⌈log₂ n⌉`-bit field of a merged entry, and `id` reads it with
+  the key it compares, 3.0–5.3 more instructions a hit than the same index without it (counted,
+  eight corpora of a million keys). `key(id)` reads a table from id to slot, `⌈log₂ n⌉` bits a key and on
+  by default; `key_lookup=False` leaves it out. At a million keys the ranks take 2.5 bytes a key
+  (3 in a blocked arena) and the table 2.5 (counted). The file build ranks a source it takes in
+  strictly increasing order and refuses one out of order before it writes. The four 5.0
+  constructors keep writing `BMP9` byte for byte, and 5.0 and 5.1 do not read `BMPA`.
+- **`HashRevision::Own`: `PerfectHashIndex` on its own key hash.** 5.0's hash up to 16 bytes, 4.x's
+  folded products above, which takes 167.7 / 176.0 instructions a hit on UUIDs / URLs against
+  182.9 / 191.4 (counted). It is weaker only where this index needs no strength: keys of 97 bytes
+  or more can be made to share all 128 bits of it, and such keys form a run sorted by key that a
+  lookup bisects in at most `⌈log₂ run⌉ + 1` compares. `hash_revision="own"` in Python.
+- **`plan` admits the perfect hash where ids must be ordered.** `Needs::ordered` without `prefix`,
+  `common_prefix` or `fuzzy` ranks `PerfectHashIndex` with sorted ids, priced as that build, and the
+  ladder names it; `lexindex build --ordered` builds it. An `Overlay` compacts a perfect hash in the
+  options it was built with, and refuses one built without `key_lookup`, whose keys it cannot read
+  back. The C ABI opens a `BMPA` blob; building one there is not offered, nor in the Polars plugin
+  yet.
+
 ## [5.0.0] — 2026-11-06
 
 ### Deprecated

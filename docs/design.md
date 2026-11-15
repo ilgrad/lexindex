@@ -884,6 +884,32 @@ them: an interleaved row pushed the offset pair up to 36 bytes from the base ins
 extra line splits cost a member probe 6 ns against 3 for this layout. The tag alone would
 already stop a reader from before 2.0, as an unknown arena encoding.
 
+**Sorted ids and an own hash: `BMPA` (5.2).** A build with `PerfectHashOptions` writes a second
+revision beside `BMP9`, whose 40-byte header adds a flags byte and a rank width to `BMP9`'s: flag 1
+keys the index on its own hash, flag 2 numbers the keys by rank, flag 4 keeps the table from rank to
+slot after the arena, `[MPH][arena][table][side]`. A blob sets flag 1 or 2, sets 4 only with 2, and
+names the rank width the key count needs; anything else is refused at load. With sorted ids a
+blocked arena stores each key's rank in the fewest whole bytes that hold `n − 1`, in front of the
+key's bytes, and its offsets count the key bytes alone, so slot `i`'s key starts `w · (i + 1)` past
+its span and a one-byte block still fits; a merged entry gains a `⌈log₂ n⌉`-bit field beside its
+start and length. `id` compares the key it lands on, as it always has, and reads the rank beside it:
+in the merged entry it has already loaded, or in the bytes just in front of the key it has just
+compared. At a million keys that is 2.5 bytes a key in a merged arena and 3 in a blocked one, and
+the table `⌈log₂ n⌉` bits a key, 2.5 bytes (counted, ten corpora). Neither is checked at load, which
+would read every rank and every entry and so every page `load_mmap` leaves unread: a rank of `n`
+or more is no answer, and a table entry reaches a key only through the arena's own check that its
+slot is below `n`, so a crafted blob answers wrong ids, never ids out of range. The file build
+cannot rank keys it never holds, so it takes a source in strictly increasing order, writes each
+rank as the key arrives, and fills the table in that order.
+
+The own hash is 5.0's round up to 16 bytes and 4.x's folded products above, 167.7 / 176.0
+instructions a hit on UUIDs / URLs against 182.9 / 191.4 for the shared one (counted). Above 96
+bytes a key can be chosen to share all 128 bits of it with any number of others. The index does not
+need those bits to tell keys apart, since it compares the key: keys of one hash become a run in the
+side table sorted by key, which a lookup bisects in at most `⌈log₂ run⌉ + 1` compares, and the
+loader sorts a `BMPA` side table again so that the bisection holds on any blob. A test builds over
+10⁴ such keys and answers every id within that bound.
+
 `PerfectHashIndex` stores full keys (exact membership + `id → key`) where `CompactHashIndex` stores only
 a fingerprint (probabilistic, no reverse); the two share the same version-stable slot hash, so choosing
 between them is purely a size-vs-exactness trade, not a different lookup path.
@@ -893,7 +919,7 @@ deterministic, so the same key set gives the same ids and the same bytes. They r
 nothing about a key predicts its id, and any change to the key set reshuffles all of them — so an id
 written down outside the index must still be paired with the blob that produced it, not with a
 promise that a rebuild will agree. `StringIndex` ids are the sorted rank and survive an unchanged
-key set trivially.
+key set trivially, and so are the ids of a `PerfectHashIndex` built with sorted ids.
 
 **Blob portability.** Every field of every blob is written little-endian and read byte-wise, so a
 blob moves between machines of any endianness or pointer width — and since 1.0 that includes 32-bit
@@ -1160,6 +1186,7 @@ or — never — read it wrong.
 |---|---|---|---|
 | `BIX4` | 1.0 | `StringIndex` | unchanged since 0.5; every published `BIX4` loads |
 | `BMP9` | 5.0 | `PerfectHashIndex` | `BMP1`–`BMP8` **refused by name**; `BMP8` (4.x) names `lexindex dump \| lexindex build` |
+| `BMPA` | 5.2 (written only by a build with options) | `PerfectHashIndex` with sorted ids or its own hash | none: `BMP9` plus a flags byte and a rank width; the 5.0 constructors keep writing `BMP9` |
 | `BCH9` | 5.0 | `CompactHashIndex` | `BCH1`–`BCH8` **refused by name**; `BCH8` (4.x) stores no keys, so it names its corpus |
 | `BCL3` | 5.0 | `ClosedHashIndex` | `BCL1` (2.0–3.x) and `BCL2` (4.x) **refused by name**; `BCL2` stores no keys, so it names its corpus |
 | `BDX3` | 4.0 | `DictIndex` | `BDX1` (2.0) and `BDX2` (2.2–3.x) **refused by name** — `BDX1` had no microblocks and unpacked per-block arrays, `BDX2` a header byte an entry, one codec and no phrase dictionary |
@@ -1168,7 +1195,7 @@ or — never — read it wrong.
 | `BHD2` | 5.0 | `HashedDictIndex` | `BHD1` (4.1–4.x) **refused by name**, naming `lexindex dump \| lexindex build`; the dictionary inside it is a `BDX3`, `BDX4` or `BDX5` blob, read by `DictIndex`'s loader |
 | `BDA1` | 4.5 | `DoubleArrayIndex` | none: the first |
 | `OVL2` | 1.0 | `Overlay` | `OVL1` **read**; saving again writes `OVL2` |
-| `MPH3` | 4.0 | the minimal perfect hash, inside `BMP9`, `BCH9`, `BCL3` and `BHD2` | `MPH2` (1.1–3.0) **read**, inside those containers and standalone, under its own seed geometry; `MPH1` (1.0) **read** as a standalone blob |
+| `MPH3` | 4.0 | the minimal perfect hash, inside `BMP9`, `BMPA`, `BCH9`, `BCL3` and `BHD2` | `MPH2` (1.1–3.0) **read**, inside those containers and standalone, under its own seed geometry; `MPH1` (1.0) **read** as a standalone blob |
 
 **The policy is that a refusal must say which version wrote the file.** A blob refused on a bare "bad
 magic" sends someone hunting for disk corruption when the file is intact and merely old, so all three

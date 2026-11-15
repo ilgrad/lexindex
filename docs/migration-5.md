@@ -222,6 +222,37 @@ longer a major version. The message starts
 `build error:` rather than `format error:`. The C ABI answers `LEXINDEX_STATUS_BUILD` for these,
 where it answered `LEXINDEX_STATUS_FORMAT`. Python raises `ValueError` for both, as it did.
 
+## A `PerfectHashIndex` with options writes `BMPA` (5.2)
+
+Nothing changes for code that builds as 5.0 did: `PerfectHashIndex::build`,
+`build_with_fingerprints`, `build_to_file` and `build_to_file_with_fingerprints`, and the Python
+constructor and `build_to_file` without the new keywords, write `BMP9` byte for byte. A build that
+asks for sorted ids or the index's own hash writes a second revision, `BMPA`:
+
+| | Rust | Python | Command line |
+|---|---|---|---|
+| Ids in sorted key order | `PerfectHashOptions::new().with_sorted_ids(true)` | `sorted_ids=True` | `lexindex build --index perfect --ordered` |
+| Without the id → key table | `.with_key_lookup(false)` | `key_lookup=False` | — |
+| The own hash, cheaper on long keys | `.with_hash(HashRevision::Own)` | `hash_revision="own"` | — |
+| Build | `build_with_options(keys, options)`, `build_to_file_with_options(path, source, options)` | the constructor, `build_to_file` | `build` |
+
+Three things to know before writing one:
+
+- **5.0 and 5.1 do not read `BMPA`.** Every reader from 5.2 on reads both revisions with the same
+  `from_bytes`, `load` and `load_mmap`, and the blob says which options it was built with
+  (`options()`, `has_sorted_ids()`). Build `BMPA` only where every reader is 5.2 or later.
+- **With sorted ids a key's id is its rank**, the id `StringIndex` and `DictIndex` give the same
+  key, and it stays so across a rebuild over the same keys. `build_to_file` ranks keys it never
+  holds, so its source must yield them in strictly increasing order of their bytes; a source out of
+  order is refused before anything is written.
+- **Without the id → key table, `key` answers `None`**, `lexindex dump` refuses the blob, and an
+  `Overlay` over it cannot compact. Keep the key list it was built from, as for a keyless index
+  below.
+
+`plan` ranks this build where the needs are `ordered` without `prefix`, `common_prefix` or `fuzzy`,
+and `--index auto` may pick it: it answers ordered ids and `key(id)` in order, and no prefix or range
+query.
+
 ## Keep the key list of a keyless index
 
 `CompactHashIndex` and `ClosedHashIndex` store no keys, so `lexindex dump` has nothing to hand back

@@ -304,6 +304,15 @@ n = PerfectHashIndex.build_to_file(lambda: (line.rstrip("\n") for line in open("
 # a member +4 ns, the same ids. build_to_file takes the same keyword.
 stop = PerfectHashIndex(stop_words, fingerprints=True)
 stop.has_fingerprints()        # True
+
+# ids in sorted key order, as StringIndex gives them: the rank is stored beside each key, and
+# key(id) reads a table from id to slot (key_lookup=False leaves it out; key then answers None).
+# A blob lexindex 5.2 and later read; build_to_file takes the same keywords and a sorted source.
+ranked = PerfectHashIndex(["PUT", "GET", "POST"], sorted_ids=True)
+ranked.id("POST")              # 1
+ranked.key(2)                  # "PUT"
+ranked.has_sorted_ids()        # True
+long_keys = PerfectHashIndex(urls, hash_revision="own")   # cheaper on keys past 16 bytes
 ```
 
 Use `id_unchecked` only for a **fixed / closed vocabulary** where membership is already guaranteed —
@@ -535,6 +544,7 @@ across the seven:
 | `StringIndex` | two ids | `None`, exact | `from_untrusted_bytes`; `from_bytes` can panic | yes | yes |
 | `DictIndex` | two ids | `None`, exact | any loader | yes | yes |
 | `PerfectHashIndex` | two ids, from the stored keys if their hashes tie | `None`, exact | any loader | yes | yes |
+| `PerfectHashIndex`, sorted ids | two ids, which are their ranks | `None`, exact | any loader | opens it; no build | not yet |
 | `DoubleArrayIndex` | two ids | `None`, exact | any loader | no | no |
 | `HashedDictIndex` | two ids: the build refuses a pair equal in both hashes | `None`, or a rank at `2^-bits`; exact in `id` at zero bits | any loader | yes | yes |
 | `CompactHashIndex` | two ids, **one** if equal in both hashes | `None`, or an id at `2^-bits` | any loader | yes | yes |
