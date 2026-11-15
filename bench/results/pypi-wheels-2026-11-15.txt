@@ -1,0 +1,54 @@
+PyPI JSON API, latest release of each package, read 2026-11-15
+
+lexindex 5.0.0, uploaded 2026-11-06, requires-python >=3.11, sdist yes
+  cp311-abi3: macosx_arm64 macosx_x86_64 manylinux_aarch64 manylinux_x86_64 musllinux_aarch64 musllinux_x86_64 win_amd64
+  cp314-cp314t: macosx_arm64 manylinux_aarch64 manylinux_x86_64 musllinux_aarch64 musllinux_x86_64 win_amd64
+  cp315-abi3.abi3t: macosx_arm64 manylinux_aarch64 manylinux_x86_64 musllinux_aarch64 musllinux_x86_64 win_amd64
+
+lexindex-polars 0.2.0, uploaded 2026-11-06, requires-python >=3.11, sdist no
+  cp311-abi3: macosx_arm64 macosx_x86_64 manylinux_aarch64 manylinux_x86_64 win_amd64
+
+marisa-trie 1.4.1, uploaded 2026-04-08, requires-python >=3.9, sdist yes
+  cp310-cp310: macosx_arm64 macosx_x86_64 manylinux_aarch64 manylinux_x86_64 musllinux_aarch64 musllinux_x86_64 win32 win_amd64 win_arm64
+  cp311-cp311: macosx_arm64 macosx_x86_64 manylinux_aarch64 manylinux_x86_64 musllinux_aarch64 musllinux_x86_64 win32 win_amd64 win_arm64
+  cp312-cp312: macosx_arm64 macosx_x86_64 manylinux_aarch64 manylinux_x86_64 musllinux_aarch64 musllinux_x86_64 win32 win_amd64 win_arm64
+  cp313-cp313: macosx_arm64 macosx_x86_64 manylinux_aarch64 manylinux_x86_64 musllinux_aarch64 musllinux_x86_64 win32 win_amd64 win_arm64
+  cp313-cp313t: macosx_arm64 macosx_x86_64 manylinux_aarch64 manylinux_x86_64 musllinux_aarch64 musllinux_x86_64 win32 win_amd64 win_arm64
+  cp314-cp314: macosx_arm64 macosx_x86_64 manylinux_aarch64 manylinux_x86_64 musllinux_aarch64 musllinux_x86_64 win32 win_amd64 win_arm64
+  cp314-cp314t: macosx_arm64 macosx_x86_64 manylinux_aarch64 manylinux_x86_64 musllinux_aarch64 musllinux_x86_64 win32 win_amd64 win_arm64
+  cp39-cp39: macosx_arm64 macosx_x86_64 manylinux_aarch64 manylinux_x86_64 musllinux_aarch64 musllinux_x86_64 win32 win_amd64 win_arm64
+
+datrie 0.8.3, uploaded 2025-08-28, requires-python !=3.0.*,!=3.1.*,!=3.2.*,!=3.3.*,>=2.7, sdist yes
+  no wheel
+
+DAWG 0.8.0, uploaded 2020-02-19, requires-python unstated, sdist yes
+  cp35-cp35m: macosx_x86_64
+  cp36-cp36m: macosx_x86_64
+  cp37-cp37m: macosx_x86_64
+  cp38-cp38: macosx_x86_64
+
+DAWG2 0.13.4.1, uploaded 2026-11-12, requires-python <3.16,>=3.10, sdist yes
+  cp310-cp310: macosx_arm64 macosx_universal2 macosx_x86_64 manylinux_i686 manylinux_x86_64 musllinux_i686 musllinux_x86_64 win32 win_amd64
+  cp311-cp311: macosx_arm64 macosx_universal2 macosx_x86_64 manylinux_i686 manylinux_x86_64 musllinux_i686 musllinux_x86_64 win32 win_amd64
+  cp312-cp312: macosx_arm64 macosx_universal2 macosx_x86_64 manylinux_i686 manylinux_x86_64 musllinux_i686 musllinux_x86_64 win32 win_amd64
+  cp313-cp313: macosx_arm64 macosx_universal2 macosx_x86_64 manylinux_i686 manylinux_x86_64 musllinux_i686 musllinux_x86_64 win32 win_amd64
+  cp314-cp314: macosx_arm64 macosx_universal2 macosx_x86_64 manylinux_i686 manylinux_x86_64 musllinux_i686 musllinux_x86_64 win32 win_amd64
+  cp315-cp315: macosx_arm64 macosx_universal2 macosx_x86_64 manylinux_i686 manylinux_x86_64 musllinux_i686 musllinux_x86_64 win32 win_amd64
+
+pyahocorasick 2.3.1, uploaded 2026-04-27, requires-python >=3.10, sdist yes
+  cp310-cp310: macosx_arm64 macosx_universal2 manylinux_aarch64 manylinux_x86_64 musllinux_aarch64 musllinux_x86_64 win_amd64
+  cp311-cp311: macosx_arm64 macosx_universal2 manylinux_aarch64 manylinux_x86_64 musllinux_aarch64 musllinux_x86_64 win_amd64
+  cp312-cp312: macosx_arm64 macosx_universal2 manylinux_aarch64 manylinux_x86_64 musllinux_aarch64 musllinux_x86_64 win_amd64
+  cp313-cp313: macosx_arm64 macosx_universal2 manylinux_aarch64 manylinux_x86_64 musllinux_aarch64 musllinux_x86_64 win_amd64
+  cp314-cp314: macosx_arm64 macosx_universal2 manylinux_aarch64 manylinux_x86_64 musllinux_aarch64 musllinux_x86_64 win_amd64
+
+ahocorasick-rs 1.0.3, uploaded 2025-10-08, requires-python >=3.10, sdist yes
+  cp310-cp310: macosx_arm64 macosx_universal2 macosx_x86_64 manylinux_aarch64 manylinux_x86_64 win_amd64
+  cp311-cp311: macosx_arm64 macosx_universal2 macosx_x86_64 manylinux_aarch64 manylinux_x86_64 win_amd64
+  cp312-cp312: macosx_arm64 macosx_universal2 macosx_x86_64 manylinux_aarch64 manylinux_x86_64 win_amd64
+  cp313-cp313: macosx_arm64 macosx_universal2 macosx_x86_64 manylinux_aarch64 manylinux_x86_64 win_amd64
+  cp314-cp314: macosx_arm64 macosx_universal2 macosx_x86_64 manylinux_aarch64 manylinux_x86_64 win_amd64
+  cp314-cp314t: macosx_arm64 macosx_universal2 macosx_x86_64 manylinux_aarch64 manylinux_x86_64 win_amd64
+
+flashtext 2.7, uploaded 2018-02-16, requires-python unstated, sdist yes
+  no wheel
