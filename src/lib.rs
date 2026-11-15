@@ -326,14 +326,23 @@ pub mod fuzzing {
     /// **no input may panic out of this function**, and any index that does load must answer its
     /// own keys with their own ranks and decode each of them back, because the loader checked
     /// every node's outputs and bytes to say so. The walks that read the transducer lazily, a
-    /// field at a time, must also agree with `fst`'s own decoder on every key and one past it.
+    /// field at a time, must also agree with `fst`'s own decoder on every key and one past it, and
+    /// a scan resumed after each key must start at the next one.
     pub fn parse_string(bytes: &[u8]) -> bool {
         let Ok(idx) = crate::StringIndex::from_untrusted_bytes(bytes) else {
             return false;
         };
         let mut n = 0u64;
+        let mut cursor: Option<String> = None;
         for (rank, (key, id)) in idx.iter().enumerate() {
             assert_eq!(id, rank as u64, "loaded index answers {key:?} with {id}");
+            if let Some(after) = cursor.replace(key.clone()) {
+                assert_eq!(
+                    idx.iter_after(&after).next(),
+                    Some((key.clone(), id)),
+                    "the scan resumed after {after:?} does not start at {key:?}"
+                );
+            }
             assert_eq!(
                 idx.id(&key),
                 Some(id),

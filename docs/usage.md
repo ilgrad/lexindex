@@ -143,6 +143,8 @@ idx.range_count("apricot", "cherry")  # 2  — what range() would return, uncoun
 # builds a giant list and never decodes a key twice
 list(idx)                # [("apple", 0), ("apricot", 1), ("banana", 2), ("cherry", 3)]
 dict(idx)                # {"apple": 0, "apricot": 1, "banana": 2, "cherry": 3}
+list(idx.iter_after("apricot"))  # [("banana", 2), ("cherry", 3)] -- resumed after a cursor, which
+                                 # need not be a key
 
 # every query takes a limit: stop after that many matches, walking no further
 idx.prefix("ap", limit=1)        # [("apple", 0)]
@@ -393,6 +395,8 @@ ids = vocab.ids_of(["to", "of"])   # list[int]; ids_of_bytes / ids_into as on th
 vocab.id(b"\xff")              # bytes as well as str, as CompactHashIndex takes them
 vocab.save("vocab.bcl")
 vocab = ClosedHashIndex.load("vocab.bcl")   # no load_mmap: the whole blob is the perfect hash
+# A corpus that does not fit in memory: hashed as it streams, the bytes save writes.
+ClosedHashIndex.build_to_file((line.rstrip("\n") for line in open("vocab.txt")), "vocab.bcl")
 ```
 
 The same perfect hash as `CompactHashIndex` over the same keys, so the ids agree with its
@@ -400,6 +404,11 @@ The same perfect hash as `CompactHashIndex` over the same keys, so the ids agree
 Reach for it as a token → id map on a hot path where the caller controls the queries — a
 tokenizer over its own vocabulary, a join on a key column the index was built from — and for
 `CompactHashIndex` the moment a stranger can ask.
+
+There is no `vocab[key]`, and that is the design rather than a gap. The dict spelling raises
+`KeyError` for a key the index does not hold, and this index cannot tell such a key from a
+member: it would return some member's id where the caller expects the error. `CompactHashIndex`
+has `[]`, `in` and `get`, and its fingerprints are what let it raise.
 
 ## `DictIndex` — ordered, every key stored, 51 % below `StringIndex`
 
@@ -437,6 +446,8 @@ paths = DictIndex(path_list, block=1024, labels=True)  # also tries a dictionary
                                             # 9.28 -> 8.50 B/key, URLs and titles 3-4 %; a lookup
                                             # then reads 1.5 labels (+24 % instructions and +15 %
                                             # time on paths). Elsewhere the plain blob, byte for byte
+words = DictIndex.from_sorted(sorted_words, block=64)  # keys already in byte order: the same index,
+                                            # and a key below its predecessor raises ValueError
 words.save("words.bdx")
 # A corpus that does not fit in memory: sorted in runs spilled beside the output, encoded into the
 # file as it goes. Same bytes as the constructor plus save; returns the number of distinct keys.
@@ -550,7 +561,7 @@ across the seven:
 | `StringIndex` | two ids | `None`, exact | `from_untrusted_bytes`; `from_bytes` can panic | yes | yes |
 | `DictIndex` | two ids | `None`, exact | any loader | yes | yes |
 | `PerfectHashIndex` | two ids, from the stored keys if their hashes tie | `None`, exact | any loader | yes | yes |
-| `DoubleArrayIndex` | two ids | `None`, exact | any loader | no | no |
+| `DoubleArrayIndex` | two ids | `None`, exact | any loader | no | yes |
 | `HashedDictIndex` | two ids: the build refuses a pair equal in both hashes | `None`, or a rank at `2^-bits`; exact in `id` at zero bits | any loader | yes | yes |
 | `CompactHashIndex` | two ids, **one** if equal in both hashes | `None`, or an id at `2^-bits` | any loader | yes | yes |
 | `ClosedHashIndex` | two ids, **one** if equal in both hashes | some member's id | any loader | yes | yes |
@@ -567,6 +578,32 @@ collide are another matter: above 16 bytes assume such a pair is cheap to find. 
 cryptographic and carries no proof ([the design notes](design.md#compacthashindex)), so if a stranger
 chooses the keys you build over, use an index from the first five rows. `plan` and
 the `lexindex` command leave the last two out unless told the vocabulary is closed.
+
+## What each front end offers
+
+Python offers what Rust does, index by index: the build, the streamed build to a file, `save`,
+`load`, `load_mmap`, the untrusted load, `id`, many ids in one call, `key` and the prefix family,
+wherever the Rust index has them; `DictIndex.iter_after` is the one cell **not offered** (its
+`iter` and `range` are). The other three front ends offer less, by design. Each cell below names
+what it offers, and what a cell does not name is **not offered**:
+
+| | C ABI | command line | Polars plugin |
+|---|---|---|---|
+| `StringIndex` | build, save, open, `id`, many ids, `key`; **not offered**: the streamed build, `load_mmap`, the prefix family | `build`, `dump` | `id`, `contains`, `key` |
+| `DictIndex` | build at the default block, save, open, `id`, many ids, `key`; **not offered**: another block or layout, the streamed build, `load_mmap`, the prefix family | `build` (`--block`, `--labels`), `dump` | `id`, `contains`, `key` |
+| `DoubleArrayIndex` | **not offered** | `build`; **not offered**: `dump` | `id`, `contains` |
+| `PerfectHashIndex` | build without fingerprints, save, open, `id`, many ids, `key`; **not offered**: fingerprints at build, the streamed build, `load_mmap` | `build`, `dump` | `id`, `id_unchecked`, `contains`, `key` |
+| `CompactHashIndex` | build at 8 fingerprint bits, save, open, `id`, many ids; **not offered**: another width, the streamed build, `load_mmap`, byte keys | `build`; it stores no key to `dump` | `id`, `id_unchecked`, `contains` |
+| `ClosedHashIndex` | build, save, open, `id`, many ids; **not offered**: the streamed build, byte keys | `build`; it stores no key to `dump` | `id`, `id_unchecked` |
+| `HashedDictIndex` | build at 8 fingerprint bits over the default block, save, open, `id`, many ids, `key`; **not offered**: `load_mmap` | `build`, `dump` | `id`, `id_unchecked`, `contains`, `key` |
+| `Overlay` | **not offered** | `dump` over a `StringIndex` or `PerfectHashIndex` base | **not offered** |
+| `plan`, `inspect` | the kind of an open index (`lexindex_index_kind`); **not offered**: `plan`, `inspect` | `plan`, `inspect` | **not offered** |
+
+Across a whole column, **not offered**: a lookup on the command line, which plans, builds,
+inspects and dumps; `load_mmap` in the C ABI and the plugin, which both read the whole file; and
+a prefix, range or common-prefix expression in the plugin. Where the plugin does not offer an
+expression for a kind — `key` on the three with no reverse lookup, `contains` on `ClosedHashIndex`,
+`id_unchecked` on the three that search — it raises `ComputeError` and names the kind.
 
 ## `Overlay` — edits without a rebuild
 
