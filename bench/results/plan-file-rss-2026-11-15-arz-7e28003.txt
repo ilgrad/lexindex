@@ -1,0 +1,18 @@
+date: 2026-11-15
+host: arz, Linux 7.3.3-200.fc44.x86_64
+commit: 7e28003
+binary: lexindex 5.0.0 — price, build and inspect string↔id indexes
+keys: paths-full.txt, 7343721 lines, 925494809 bytes
+streamed (plan_file): peak resident 283880 KiB
+held (plan): peak resident 1420604 KiB
+ladders identical: yes
+
+7343721 keys, mean length 125.0, mean shared prefix 112.0, ranked by size
+* DictIndex             47959767 bytes   6.53 B/key    827 ns   6.60 B/key resident   8254.9 ms build  estimated at block 1024
++ DictIndex             52106581 bytes   7.10 B/key    778 ns   7.26 B/key resident   8254.9 ms build  estimated at block 256
++ DictIndex             59011222 bytes   8.04 B/key    769 ns   8.33 B/key resident   8254.9 ms build  estimated at block 128 micro 8
+  HashedDictIndex       74971767 bytes  10.21 B/key    810 ns  10.61 B/key resident  13561.7 ms build  estimated at block 256
+  StringIndex           75698804 bytes  10.31 B/key   1073 ns  10.31 B/key resident  19458.1 ms build  estimated
++ PerfectHashIndex     673591982 bytes  91.72 B/key    303 ns  91.96 B/key resident  26112.6 ms build  estimated
+the rows marked * and + are what no other row beats on both size and speed
+the nanoseconds and the build times are a model of this crate's own machine, not a measurement of yours

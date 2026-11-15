@@ -727,7 +727,8 @@ could take never moves down. Each search leaves that slot for its first label, i
 of them, and the next row sharing one starts there. A small alphabet needs it: the free slots left
 low in the array suit no label, and without floors every row rescanned them — a build over 480 k
 English words took 16.6 s, and 0.5 with them, every row placed where it was before. 74 % of the
-slots are used on jieba's lexicon, 98 % on English words.
+slots are used on jieba's lexicon, 98 % on English words
+([`da-slots-2026-11-15-arz-a1d7cc9.json`](https://github.com/ilgrad/lexindex/blob/main/bench/results/da-slots-2026-11-15-arz-a1d7cc9.json)).
 
 **The walks.** `for_each_common_prefix` decodes a character, reads its label and reads a slot, and
 stops at the first mismatch or leaf. `for_each_occurrence` decodes the text once into labels — on the
