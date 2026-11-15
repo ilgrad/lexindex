@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Documentation
+
+- **A mapped index sits on small pages on btrfs, not everywhere.** The usage guide said it of every
+  filesystem. On Linux 7.3.3 a `load_mmap` blob on a tmpfs mounted `huge=always` was mapped 2 MiB at
+  a time in every whole 2 MiB range, and on one mounted `huge=within_size` after one
+  `MADV_COLLAPSE`; on btrfs and on `/dev/shm` it got none. The guide now gives what each got, the
+  recipe, and the `smaps` fields that show it; `bench/thp_mmap.py` counts them.
+
 ## [5.0.0] — 2026-11-06
 
 ### Deprecated
