@@ -567,6 +567,21 @@ mod mph {
 /// magic now, one branch in, which is exactly the failure this test exists to catch — and it did not
 /// catch it, because nothing in CI built the `fuzzing` feature. Both are fixed here: the seeds are
 /// current, and `ci.yml` runs this test.
+/// The bounds a random mutation of the hash blobs almost never reaches: each remap entry set to a
+/// boundary value in turn, and every field overwritten with one. Each copy is refused, or answers
+/// inside `[0, n)`, never a panic.
+#[cfg(all(feature = "fuzzing", feature = "mph"))]
+#[test]
+fn a_remap_entry_or_a_field_at_a_boundary_is_refused_or_stays_in_the_image() {
+    let remapped: Vec<String> = (0..2000).map(|i| format!("boundary-{i}")).collect();
+    let small: Vec<String> = (0..24).map(|i| format!("k{i}")).collect();
+    let runs = lexindex::fuzzing::hash_boundaries(&remapped, &small);
+    for (kind, (remaps, overwrites)) in ["perfect", "compact", "closed"].iter().zip(runs) {
+        assert!(remaps > 0, "{kind}: the build has no remap entry to set");
+        assert!(overwrites > 0, "{kind}");
+    }
+}
+
 #[cfg(all(feature = "fuzzing", feature = "mph"))]
 #[test]
 fn the_fuzz_shims_accept_a_real_blob() {
@@ -624,6 +639,24 @@ fn the_fuzz_shims_accept_a_real_blob() {
     assert!(lexindex::fuzzing::parse_compact_frame(&blob, true));
     let blob = std::fs::read(data("golden-5.0.0-closed.bcl")).unwrap();
     assert!(lexindex::fuzzing::parse_closed_frame(&blob));
+
+    // The three hash blobs loaded and queried by their targets, every perfect-hash layout among
+    // them, and each refused by the others' shims.
+    for name in [
+        "golden-5.0.0-perfect.bmp",
+        "golden-5.0.0-perfect-fp.bmp",
+        "golden-5.0.0-perfect-overflow.bmp",
+        "golden-5.0.0-perfect-merged.bmp",
+        "golden-5.0.0-perfect-merged-fp.bmp",
+    ] {
+        let blob = std::fs::read(data(name)).unwrap();
+        assert!(lexindex::fuzzing::load_perfect(&blob), "{name}");
+    }
+    assert!(lexindex::fuzzing::load_compact(&compact));
+    assert!(lexindex::fuzzing::load_closed(&blob));
+    assert!(!lexindex::fuzzing::load_perfect(&compact));
+    assert!(!lexindex::fuzzing::load_compact(&perfect));
+    assert!(!lexindex::fuzzing::load_closed(&perfect));
 
     // The closed index's blob, through its own target; the other hash blobs are refused at the
     // magic, and its blob at theirs.

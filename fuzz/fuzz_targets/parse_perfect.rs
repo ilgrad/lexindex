@@ -2,6 +2,10 @@
 //!
 //! Same contract as `parse_compact`, over a wider surface: this one also validates a string arena —
 //! an offset table whose ends must span its data — and the three blob versions still accepted.
+//!
+//! Then it loads the bytes both ways and queries what loaded: every stored key read back and asked
+//! for, beside a fixed set of strangers, through `id`, `id_unchecked` and `ids_of`, every answer
+//! inside `[0, n)` — the perfect hash, its remap and the side table, which the framing never reads.
 
 #![no_main]
 
@@ -14,4 +18,5 @@ fuzz_target!(|data: &[u8]| {
     // load's payload checksum, which the memory-mapped path skips.
     let _ = lexindex::fuzzing::parse_perfect_frame(data, false);
     let _ = lexindex::fuzzing::parse_perfect_frame(data, true);
+    let _ = lexindex::fuzzing::load_perfect(data);
 });

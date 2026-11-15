@@ -164,8 +164,10 @@ verbatim — after a null check on every function that has a status to report on
 test recounts every number in this paragraph from the source. Miri and
 AddressSanitizer run weekly over the byte-range code and the C ABI, Miri also on a 32-bit
 target, and libFuzzer daily over the eight parsers a target can hold to a return value: `BCH9`,
-`BMP9`, `BCL3`, `BDX3`, `BDX4`, `BDX5`, `BHD2` and `BDA1` — loaded and then queried, since a dictionary's
-block data is bounds-checked and a sidecar's rank clamped on the read rather than at load — `OVL2`/`OVL1`, and
+`BMP9`, `BCL3`, `BDX3`, `BDX4`, `BDX5`, `BHD2` and `BDA1` — each loaded and then queried, since a dictionary's
+block data is bounds-checked, a sidecar's rank clamped and a hash index's slot bounded on the read
+rather than at load; `BCL3`, whose one loader verifies the payload, also with both checksums
+recomputed, as anyone crafting a blob would — `OVL2`/`OVL1`, and
 the standalone `MPH3`/`MPH2`/`MPH1` from inside, each run
 starting from the
 corpus the last one left. `inspect` has a target of its own, since it reads a header of *any*

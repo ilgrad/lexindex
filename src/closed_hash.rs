@@ -438,6 +438,61 @@ impl ClosedHashIndex {
         Self::parse_frame(bytes).is_ok()
     }
 
+    /// Load `bytes` and query what loaded; `true` if it did. The one loader verifies the payload
+    /// checksum, which no mutation keeps, so the bytes are also loaded resealed -- both checksums
+    /// recomputed, as anyone crafting a blob would -- which is how the perfect hash, its remap and
+    /// the side table meet arbitrary bytes. A crafted blob may answer wrong ids, never ids outside
+    /// `[0, n)`, through `id` and `ids_of`.
+    #[cfg(feature = "fuzzing")]
+    pub(crate) fn fuzz_load_and_query(bytes: &[u8]) -> bool {
+        let checked = Self::from_bytes(bytes).ok();
+        let mut resealed = bytes.to_vec();
+        if resealed.len() >= HEADER {
+            let payload = crate::blob::hash_block(&resealed[HEADER..]);
+            resealed[24..32].copy_from_slice(&payload.to_le_bytes());
+            let check = crate::blob::hash_bytes(&resealed[..CHECKED]) as u32;
+            resealed[CHECKED..HEADER].copy_from_slice(&check.to_le_bytes());
+        }
+        let sealed = Self::from_bytes(&resealed).ok();
+        assert!(
+            checked.is_none() || sealed.is_some(),
+            "a blob that loads loads resealed"
+        );
+        let probes = crate::blob::fuzz_probes();
+        for idx in checked.iter().chain(&sealed) {
+            let n = idx.len();
+            for q in &probes {
+                assert!((idx.id(q) as usize) < n.max(1), "id({q:?})");
+            }
+            assert!(
+                idx.ids_of(&probes)
+                    .iter()
+                    .all(|&id| (id as usize) < n.max(1))
+            );
+        }
+        checked.is_some()
+    }
+
+    /// Every remap entry of a build over `remapped` at each boundary value in turn
+    /// ([`Mphf::with_remap_boundaries`]), written out, and every byte position of a build over
+    /// `small` overwritten with each ([`crate::blob::fuzz_overwrites`]): each copy loaded and
+    /// queried by [`fuzz_load_and_query`](Self::fuzz_load_and_query). How many of each ran.
+    #[cfg(feature = "fuzzing")]
+    pub(crate) fn fuzz_boundaries(remapped: &[String], small: &[String]) -> (usize, usize) {
+        let mut idx = Self::build(remapped).expect("a build");
+        let variants = idx.mph.with_remap_boundaries();
+        let remaps = variants.len();
+        for mph in variants {
+            let kept = std::mem::replace(&mut idx.mph, mph);
+            Self::fuzz_load_and_query(&idx.to_bytes());
+            idx.mph = kept;
+        }
+        let blob = Self::build(small).expect("a build").to_bytes();
+        let overwrites =
+            crate::blob::fuzz_overwrites(&blob, small.len(), Self::fuzz_load_and_query);
+        (remaps, overwrites)
+    }
+
     /// The lexindex framing of `bytes`, parsed and bounds-validated — magic, both checksums,
     /// lengths and the side table — with the MPH region located but **not** deserialised. Safe on
     /// arbitrary bytes: this is the half a property test fuzzes, and everything
