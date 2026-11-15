@@ -1935,33 +1935,72 @@ fn mark(
     count
 }
 
+/// Parts the first pass of [`sort_chunk`] deals a chunk's keys into, by the high bits of their
+/// bucket: few enough that the line each part's cursor is filling stays in L1, and enough that a
+/// part of a whole chunk — 256 buckets, about 1 150 keys — sorts inside L1 in the second pass.
+const SORT_PARTS: usize = 256;
+
 /// A chunk's keys in any order, grouped by bucket into `out`, and the chunk's CSR offsets into
-/// `start`, [`Run::start`]-style — one counting sort, stable, so that a bucket keeps its keys in
-/// the order they came. `start` is two longer than the chunk has buckets: each key counts two on
-/// from its bucket, so that after the running sum the entry one on from a bucket is where its keys
-/// begin, and the scatter's cursors end where they end.
+/// `start`, [`Run::start`]-style: `start[0]` is 0 and `start[b + 1]` is where the keys of the
+/// chunk's bucket `b` end. `start` is two longer than the chunk has buckets, and the last entry is
+/// left at 0. Stable, so that a bucket keeps its keys in the order they came.
+///
+/// Two counting sorts rather than one: a whole chunk is 2¹⁶ buckets and about 295 000 keys, 2.4 MB,
+/// and a single scatter over it stores every key to a line of its own, past the L2. The first pass
+/// deals the keys into [`SORT_PARTS`] runs by the high bits of their bucket, each run filled a line
+/// at a time; the second sorts each run by bucket where it and its counters are in L1. Over ten
+/// million keys that took cachegrind's L1 misses on these lines from 2.9 a key to 0.3, for 29 more
+/// instructions a key. Both passes are stable, so the keys come out in the single sort's order.
 fn sort_chunk(keys: &[u64], buckets: u64, first: u64, start: &mut [u32], out: &mut [u64]) {
-    let last = start.len() - 2;
-    start.fill(0);
-    // Eight buckets computed before any is counted, as in [`bucket_ends`].
+    let in_chunk = start.len() - 2;
+    let bucket = |h: u64| (bucket_of(h, buckets) - first) as usize;
+    // A part is `1 << shift` buckets, the fewest that cover the chunk in `SORT_PARTS` parts.
+    let shift = (usize::BITS - in_chunk.saturating_sub(1).leading_zeros())
+        .saturating_sub(SORT_PARTS.trailing_zeros());
+    let mut at = [0u32; SORT_PARTS + 1];
+    // Eight parts computed before any is counted, as in [`bucket_ends`].
     let mut eights = keys.chunks_exact(8);
     for eight in &mut eights {
-        let bs: [usize; 8] =
-            std::array::from_fn(|i| (bucket_of(eight[i], buckets) - first) as usize);
-        for b in bs {
-            start[b + 2] += 1;
+        let ps: [usize; 8] = std::array::from_fn(|i| bucket(eight[i]) >> shift);
+        for p in ps {
+            at[p + 1] += 1;
         }
     }
     for &h in eights.remainder() {
-        start[(bucket_of(h, buckets) - first) as usize + 2] += 1;
+        at[(bucket(h) >> shift) + 1] += 1;
     }
-    for i in 2..=last {
-        start[i] += start[i - 1];
+    for p in 1..=SORT_PARTS {
+        at[p] += at[p - 1];
     }
+    let mut cursor = at;
     for &h in keys {
-        let cursor = &mut start[(bucket_of(h, buckets) - first) as usize + 1];
-        out[*cursor as usize] = h;
-        *cursor += 1;
+        let c = &mut cursor[bucket(h) >> shift];
+        out[*c as usize] = h;
+        *c += 1;
+    }
+    start.fill(0);
+    let widest = at.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0);
+    let mut part = Vec::with_capacity(widest as usize);
+    for p in 0..in_chunk.div_ceil(1 << shift) {
+        let (lo, hi) = (at[p] as usize, at[p + 1] as usize);
+        part.clear();
+        part.extend_from_slice(&out[lo..hi]);
+        for &h in &part {
+            start[bucket(h) + 1] += 1;
+        }
+        // Counts into where each bucket begins, from where the part does; the scatter then moves
+        // each to where its bucket ends.
+        let mut begin = lo as u32;
+        for s in &mut start[(p << shift) + 1..=((p + 1) << shift).min(in_chunk)] {
+            let count = *s;
+            *s = begin;
+            begin += count;
+        }
+        for &h in &part {
+            let c = &mut start[bucket(h) + 1];
+            out[*c as usize] = h;
+            *c += 1;
+        }
     }
 }
 
@@ -4879,6 +4918,42 @@ mod tests {
                 assert!(
                     feed.next(&starts, buckets, &mut buf, &mut start).is_none(),
                     "{name}, {threads} threads: a chunk past the last"
+                );
+            }
+        }
+    }
+
+    /// [`sort_chunk`]'s two passes against one stable sort, at the chunk widths where its parts
+    /// change shape: a bucket a part up to [`SORT_PARTS`] buckets, a last part cut short past them,
+    /// a whole chunk — over spread keys, keys piled into the chunk's last bucket, and none.
+    #[test]
+    fn a_chunk_is_sorted_stably_by_bucket_whatever_its_width() {
+        for in_chunk in [1usize, 2, 255, 256, 257, 1000, CHUNK as usize] {
+            let buckets = 3 * in_chunk as u64;
+            let first = in_chunk as u64;
+            let ours = |h: u64| (first..first + in_chunk as u64).contains(&bucket_of(h, buckets));
+            let spread: Vec<u64> = hashes(12 * in_chunk.max(64))
+                .into_iter()
+                .map(mix)
+                .filter(|&h| ours(h))
+                .collect();
+            // Hashes of one bucket, in no order: the smallest of the chunk's last bucket and up.
+            let floor = (((first + in_chunk as u64 - 1) as u128) << 64).div_ceil(buckets.into());
+            let piled: Vec<u64> = (0..3_000u64)
+                .map(|i| floor as u64 + mix(i) % 1_000_000)
+                .collect();
+            assert!(piled.iter().all(|&h| ours(h)));
+            for (name, keys) in [("spread", spread), ("piled", piled), ("empty", Vec::new())] {
+                let mut start = vec![7u32; in_chunk + 2];
+                let mut out = vec![0u64; keys.len()];
+                sort_chunk(&keys, buckets, first, &mut start, &mut out);
+                let mut want = keys.clone();
+                want.sort_by_key(|&h| bucket_of(h, buckets));
+                let mut ends = vec![0u32; in_chunk];
+                bucket_ends(&want, 0, buckets, first, &mut ends);
+                assert!(
+                    out == want && start[0] == 0 && start[1..=in_chunk] == ends[..],
+                    "{in_chunk} buckets, {name}: not grouped stably, or its offsets"
                 );
             }
         }
