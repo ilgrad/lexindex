@@ -381,10 +381,10 @@ impl DictIndex {
     /// label often); otherwise the blob is the plain layout's, byte for byte, and a corpus spelled
     /// in a character code takes no labels. Path lists repeat whole directory and file names under
     /// different parents, which is what a label names once: at block 1024 a million paths go
-    /// 9.323 → 8.530 bytes a key, under `marisa-trie`'s 8.81 at its smallest, and URLs, English
-    /// titles, identifiers, domains and PyPI names come out 2.7–3.8 % smaller. A member `id` reads
-    /// 1.5 labels on average through the nested dictionary: +24 % instructions on those paths and
-    /// +6–10 % elsewhere, counted and not yet timed — which is why no default builds labels.
+    /// 9.093 → 8.501 bytes a key, under `marisa-trie`'s 8.81 at its smallest, English titles, URLs
+    /// and identifiers come out 1.1–1.6 % smaller and domains and PyPI names 0.6 %. A member `id`
+    /// reads 1.5 labels on average through the nested dictionary: +24 % instructions on those paths
+    /// and +6–10 % elsewhere, counted and not yet timed — which is why no default builds labels.
     ///
     /// ```
     /// use lexindex::{DictIndex, DictLayout};
@@ -411,15 +411,16 @@ impl DictIndex {
         if !labels || choose_code(&view, threads).is_some() {
             return Self::from_view(view, block, micro);
         }
-        let plain = Self::from_sorted(&view, block, micro)?;
-        Ok(match Self::from_sorted_labelled(&view, block, micro)? {
+        let (plain, labelled) = Self::from_sorted_with_labels(&view, block, micro)?;
+        Ok(match labelled {
             Some(labelled) if labelled.serialized_len() < plain.serialized_len() => labelled,
             _ => plain,
         })
     }
 
     /// The labelled half of [`build_with`](Self::build_with) alone, whether or not it wins:
-    /// `None` where no label pays. For the harnesses that size both halves.
+    /// `None` where no label pays. For the harnesses that size both halves; it builds the plain
+    /// half too, as `build_with` does, since the two share their shard tables.
     #[cfg(feature = "fuzzing")]
     #[doc(hidden)]
     pub fn build_labelled<I, S>(items: I, block: usize) -> Result<Option<Self>, IndexError>
@@ -434,7 +435,7 @@ impl DictIndex {
         let threads = build_threads(keys.len(), block);
         let mut view = view_of(&keys, threads);
         sort_distinct(&mut view, threads);
-        Self::from_sorted_labelled(&view, block, micro_for(block))
+        Ok(Self::from_sorted_with_labels(&view, block, micro_for(block))?.1)
     }
 
     /// [`build_with_block`](Self::build_with_block) with `micro` keys a microblock rather than the
@@ -737,7 +738,7 @@ impl DictIndex {
             }
             Ok(())
         })?;
-        let (tables, phrases) = {
+        let (tables, phrases, edges) = {
             let samples: Vec<Vec<&[u8]>> = spans
                 .iter()
                 .map(|s| s.iter().map(|&(a, b)| &arena[a..b]).collect())
@@ -745,16 +746,20 @@ impl DictIndex {
             let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
             let threads = train_threads(threads.min(shards));
             let tables = train_shards(&samples, threads);
-            let phrases = mine_phrases(&samples, &tables, n, threads);
-            (tables, phrases)
+            let mine = |strict| mine_phrases(&samples, &tables, n, threads, strict);
+            let phrases = mine(phrase::STRICT);
+            let edges = edges.map(|edges| (edges, mine(phrase::LABELLED_STRICT)));
+            (tables, phrases, edges)
         };
         drop(arena);
         drop(spans);
 
-        // A labelled blob is built as well only to be compared, and the parse that names its labels
-        // needs the phrases the plain one takes.
+        // A labelled blob is built as well only to be compared, past phrases mined for it alone:
+        // their count is what says below whether it named anything.
         let labelled = match edges {
-            Some(edges) => phrases.labelled_from(edges, &mut src, block, micro, &tables)?,
+            Some((edges, mined)) => mined
+                .labelled_from(edges, &mut src, block, micro, &tables)?
+                .map(|got| (got, mined.dict.phrases())),
             None => None,
         };
         let head_width = offsets::width_of(&head_ends, offsets::SHIFT);
@@ -774,7 +779,7 @@ impl DictIndex {
             code,
         };
         crate::blob::write_atomically_with(path, |w| {
-            let Some(labelled) = &labelled else {
+            let Some((labelled, mined)) = &labelled else {
                 frame.encode(&mut src, &phrases, w)?;
                 return check();
             };
@@ -788,7 +793,7 @@ impl DictIndex {
                 std::io::Write::flush(&mut spare)?;
                 plain
             };
-            let named = first.has_labels || first.phrases > phrases.dict.phrases();
+            let named = first.has_labels || first.phrases > *mined;
             if !(named && first.bytes < plain.bytes) {
                 std::io::Write::flush(w)?;
                 let file = w.get_mut();
@@ -871,7 +876,13 @@ impl DictIndex {
         let micro = micro_for(DEFAULT_BLOCK);
         let pieces = build_pieces(spread, DEFAULT_BLOCK, micro, 1);
         let tables = train_shards(&pieces, train_threads(threads));
-        let phrases = mine_phrases(&pieces, &tables, corpus, train_threads(threads));
+        let phrases = mine_phrases(
+            &pieces,
+            &tables,
+            corpus,
+            train_threads(threads),
+            phrase::STRICT,
+        );
         drop(pieces);
         let spread = Self::from_vocabulary(
             spread,
@@ -919,26 +930,33 @@ impl DictIndex {
         Self::from_sorted(keys, block, micro)
     }
 
-    /// [`from_sorted`](Self::from_sorted) with the blob's trie labels named in its dictionary
-    /// (`crate::labels`); `None` where none pays or no shard would name them.
-    pub(super) fn from_sorted_labelled<K: AsKey + Sync>(
+    /// [`from_sorted`](Self::from_sorted), and beside it the blob with the trie labels named in its
+    /// dictionary (`crate::labels`) past phrases mined at [`phrase::LABELLED_STRICT`]: `None` where
+    /// no label pays or no shard would name one. The two share their shard tables.
+    pub(super) fn from_sorted_with_labels<K: AsKey + Sync>(
         keys: &[K],
         block: usize,
         micro: usize,
-    ) -> Result<Option<Self>, IndexError> {
+    ) -> Result<(Self, Option<Self>), IndexError> {
         let threads = build_threads(keys.len(), block);
         let pieces = build_pieces(keys, block, micro, 0);
         let tables = train_shards(&pieces, train_threads(threads));
-        let phrases = mine_phrases(&pieces, &tables, keys.len(), train_threads(threads));
+        let mine =
+            |strict| mine_phrases(&pieces, &tables, keys.len(), train_threads(threads), strict);
+        let (plain, mined) = (mine(phrase::STRICT), mine(phrase::LABELLED_STRICT));
         drop(pieces);
-        let mined = phrases.dict.phrases();
-        let Some(phrases) = phrases.labelled(keys, block, micro, &tables) else {
-            return Ok(None);
+        let labelled = match mined.labelled(keys, block, micro, &tables) {
+            Some(phrases) => {
+                let idx = Self::from_vocabulary(keys, block, micro, threads, &tables, &phrases)?;
+                // A shard that settles for no phrases names no label either, flat or nested.
+                let named =
+                    idx.phrases.has_labels() || idx.phrases.phrases() > mined.dict.phrases();
+                named.then_some(idx)
+            }
+            None => None,
         };
-        let idx = Self::from_vocabulary(keys, block, micro, threads, &tables, &phrases)?;
-        // A shard that settles for no phrases names no label either, flat or nested.
-        let named = idx.phrases.has_labels() || idx.phrases.phrases() > mined;
-        Ok(named.then_some(idx))
+        let plain = Self::from_vocabulary(keys, block, micro, threads, &tables, &plain)?;
+        Ok((plain, labelled))
     }
 
     /// Whether the dictionary names trie labels: a `BDX5` blob.
@@ -968,7 +986,13 @@ impl DictIndex {
     ) -> Result<Self, IndexError> {
         let pieces = build_pieces(keys, block, micro, usize::from(corpus != keys.len()));
         let tables = train_shards(&pieces, train_threads(threads));
-        let phrases = mine_phrases(&pieces, &tables, corpus, train_threads(threads));
+        let phrases = mine_phrases(
+            &pieces,
+            &tables,
+            corpus,
+            train_threads(threads),
+            phrase::STRICT,
+        );
         drop(pieces);
         Self::from_vocabulary(keys, block, micro, threads, &tables, &phrases)
     }

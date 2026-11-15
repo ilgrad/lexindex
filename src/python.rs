@@ -1830,10 +1830,11 @@ impl PyDictIndex {
     /// fourteen corpora, for a longer scan whose cost is not measured yet. `labels=True` tries a
     /// dictionary of the corpus's trie labels as well and keeps it where the blob comes out
     /// smaller -- path lists repeat whole directory and file names under different parents, and
-    /// at block 1024 a million paths go 9.323 -> 8.530 bytes a key, under `marisa-trie`'s 8.81 at
-    /// its smallest; URLs, titles, identifiers and domains 2.7-3.8 % -- otherwise the bytes are
-    /// the plain build's. A member lookup then reads 1.5 labels on average: +24 % instructions on
-    /// those paths, +6-10 % elsewhere, counted and not yet timed, which is why it is off by default.
+    /// at block 1024 a million paths go 9.093 -> 8.501 bytes a key, under `marisa-trie`'s 8.81 at
+    /// its smallest; titles, URLs and identifiers 1.1-1.6 %, domains 0.6 % -- otherwise the bytes
+    /// are the plain build's. A member lookup then reads 1.5 labels on average: +24 % instructions
+    /// on those paths, +6-10 % elsewhere, counted and not yet timed, which is why it is off by
+    /// default.
     #[new]
     #[pyo3(
         signature = (
