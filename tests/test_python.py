@@ -2,6 +2,7 @@
 
 import array
 import ast
+import collections.abc
 import importlib.metadata
 import importlib.util
 import inspect
@@ -1119,6 +1120,83 @@ def test_ids_of_bytes_matches_ids_of(ctor):
     expected = [cls.MISSING_ID if i is None else i for i in idx.ids_of(probes)]
     assert unpacked == expected
     assert unpacked[1] == cls.MISSING_ID  # "zulu" was never a key
+
+
+_BATCH_CTORS = [
+    lexindex.StringIndex,
+    lexindex.PerfectHashIndex,
+    lambda items: lexindex.CompactHashIndex(items, fingerprint_bits=32),
+    lexindex.ClosedHashIndex,
+    lexindex.DictIndex,
+    lambda items: lexindex.HashedDictIndex.from_dict(lexindex.DictIndex(items), 32),
+    lexindex.DoubleArrayIndex,
+]
+
+
+def _batches(idx):
+    """Every batch lookup `idx` offers, as a function from the keys to what it answers."""
+    calls = [idx.ids_of]
+    if hasattr(idx, "ids_of_bytes"):
+        code = "Q" if type(idx).ID_DTYPE == "uint64" else "I"
+
+        def into(keys):
+            out = array.array(code, [0] * 8)
+            idx.ids_into(keys, out)
+            return out.tolist()
+
+        calls += [idx.ids_of_bytes, into]
+    return calls
+
+
+@pytest.mark.parametrize("ctor", _BATCH_CTORS)
+def test_batch_lookups_take_any_sequence_of_str_and_refuse_the_rest(ctor):
+    """A tuple, a list, a list subclass read through its own iterator and any other sequence
+    answer as the list does, over keys made for the call and keys outside ASCII; a `str`, an
+    iterator, a non-sequence, an item that is not a `str` and a lone surrogate are refused."""
+    words = ["alpha", "bravo", "café", "delta", "日本語"]
+    idx = ctor(words)
+    probes = ["日本語", "alpha", "café", "delta"]
+    want = idx.ids_of(probes)
+    assert want == [idx.id(k) for k in probes]
+
+    class Backwards(list):
+        def __iter__(self):
+            return reversed(self[:])
+
+    class Seq(collections.abc.Sequence):
+        def __init__(self, items):
+            self.items = items
+
+        def __len__(self):
+            return len(self.items)
+
+        def __getitem__(self, i):
+            return self.items[i]
+
+    fresh = ["".join(reversed(k[::-1])) for k in probes]
+    assert all(f is not k for f, k in zip(fresh, probes, strict=True))
+    for call in _batches(idx):
+        first = call(probes)
+        assert call(tuple(probes)) == first
+        assert call(fresh) == first
+        assert call(Seq(probes)) == first
+        assert call(Backwards(reversed(probes))) == first
+        assert call([]) == call(())
+        for bad in ["alpha", 5, iter(probes), {"alpha": 0}, range(3), ["alpha", None], [b"alpha"]]:
+            with pytest.raises(TypeError):
+                call(bad)
+        with pytest.raises(UnicodeEncodeError):
+            call(["alpha", "\ud800"])
+
+
+@pytest.mark.parametrize("ctor", _BATCH_CTORS)
+def test_batch_lookups_take_a_numpy_array_of_str(ctor):
+    np = _numpy_or_skip()
+    words = ["alpha", "bravo", "café", "delta"]
+    idx = ctor(words)
+    probes = ["café", "alpha", "delta"]
+    for call in _batches(idx):
+        assert call(np.array(probes)) == call(probes)
 
 
 def test_ids_of_bytes_is_empty_for_no_keys():

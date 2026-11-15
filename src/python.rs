@@ -26,14 +26,16 @@
 //!
 //! # Borrowing the caller's strings
 //!
-//! Every method taking many keys (the constructors and `ids_of`) reads them as [`PyBackedStr`], a
-//! view into the Python `str`, instead of copying each one into a `String`. `build` already copies
-//! the keys it keeps, so the owned `Vec<String>` in between was pure overhead — it cost a third of
-//! a build's peak RSS on the 479 823-word dictionary.
+//! Every method taking many keys reads them as views into the Python `str`s instead of copying each
+//! one into a `String`. The constructors read [`PyBackedStr`]s: `build` already copies the keys it
+//! keeps, so the owned `Vec<String>` in between was pure overhead — it cost a third of a build's
+//! peak RSS on the 479 823-word dictionary. The batch lookups (`ids_of`, `ids_of_bytes`,
+//! `ids_into`) read [`Keys`], which views every key through one tuple that holds them all.
 //!
 //! [`PyBackedStr`] is `Send + Sync` (the string it views is immutable), so it crosses into
 //! [`Python::detach`] like the rest; the `Vec` is only borrowed there, so the Python references are
-//! released with the GIL held.
+//! released with the GIL held. The same holds for the `&str`s [`Keys`] lends and the tuple behind
+//! them.
 
 use crate::{
     DictIndex, DictLayout, DictProfile, DoubleArrayIndex, IndexError, Overlay, StringIndex,
@@ -46,7 +48,8 @@ use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
 use pyo3::sync::MutexExt;
 use pyo3::types::{
-    PyBytes, PyDict, PyIterator, PyList, PyMapping, PyMemoryView, PySlice, PyString, PyType,
+    PyBytes, PyDict, PyIterator, PyList, PyMapping, PyMemoryView, PySlice, PyString, PyTuple,
+    PyType,
 };
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -65,6 +68,55 @@ fn collect_strs(items: &Bound<'_, PyAny>) -> PyResult<Vec<PyBackedStr>> {
         out.push(item?.extract()?);
     }
     Ok(out)
+}
+
+/// A batch lookup's keys, held for the lookups by one tuple of them.
+///
+/// The lookups run with the GIL released, so every key has to stay alive without it, and a tuple
+/// holds them all: a `tuple` is taken as it is and a `list` is copied into one by CPython, under
+/// the list's lock on a free-threaded build. No key takes a reference of its own, where a
+/// `Vec<PyBackedStr>` took one per key through the iterator and gave it back after the lookups.
+/// Any other sequence is read as `Vec` reads one — no `str`, `PySequence_Check`, its iterator —
+/// and its items held in a tuple the same way.
+struct Keys<'py>(Bound<'py, PyTuple>);
+
+impl<'py> FromPyObject<'_, 'py> for Keys<'py> {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
+        if let Ok(tuple) = obj.cast_exact::<PyTuple>() {
+            return Ok(Self(tuple.to_owned()));
+        }
+        if let Ok(list) = obj.cast_exact::<PyList>() {
+            return Ok(Self(list.to_tuple()));
+        }
+        let items: Vec<Bound<'py, PyAny>> = obj.extract()?;
+        Ok(Self(PyTuple::new(obj.py(), items)?))
+    }
+}
+
+impl Keys<'_> {
+    /// Every key's UTF-8, borrowed from the tuple; a `TypeError` for an item that is not a `str`.
+    fn strs(&self) -> PyResult<Vec<&str>> {
+        // A loop rather than `collect`: collecting into a `PyResult` cannot size the `Vec` first.
+        let mut out = Vec::with_capacity(self.0.len());
+        for key in self.0.iter_borrowed() {
+            let key = key.cast::<PyString>()?;
+            let mut len: pyo3::ffi::Py_ssize_t = 0;
+            // SAFETY: `key` is a `str`. The UTF-8 CPython returns for it belongs to it and lives as
+            // long as it does, which is as long as the tuple `self` borrows holds it, and a `str`
+            // never changes.
+            let data = unsafe { pyo3::ffi::PyUnicode_AsUTF8AndSize(key.as_ptr(), &mut len) };
+            if data.is_null() {
+                return Err(PyErr::fetch(key.py()));
+            }
+            // SAFETY: a non-null answer is `len` bytes of UTF-8 at `data`.
+            out.push(unsafe {
+                std::str::from_utf8_unchecked(std::slice::from_raw_parts(data.cast(), len as usize))
+            });
+        }
+        Ok(out)
+    }
 }
 
 /// Adapt a Python iterable of `str` into a lazy Rust iterator of owned `String`.
@@ -294,8 +346,9 @@ impl PyStringIndex {
     /// Batched `id`: one call for many keys, looping in Rust to amortise the Python↔Rust boundary.
     /// Returns a list aligned with `keys`, `None` where a key is absent. (Named `ids_of`, not
     /// `ids`/`keys`, so the class is not mistaken for a mapping by `dict(index)`.)
-    fn ids_of(&self, py: Python<'_>, keys: Vec<PyBackedStr>) -> Vec<Option<u64>> {
-        py.detach(|| keys.iter().map(|k| self.inner.id(k)).collect())
+    fn ids_of(&self, py: Python<'_>, keys: Keys<'_>) -> PyResult<Vec<Option<u64>>> {
+        let keys = keys.strs()?;
+        Ok(py.detach(|| keys.iter().map(|k| self.inner.id(k)).collect()))
     }
 
     /// Batched `id` packed into a `bytes` buffer instead of a list, for callers who hand the result
@@ -307,7 +360,8 @@ impl PyStringIndex {
     ///
     /// Native endianness — unlike the blobs, which are little-endian everywhere — because the
     /// buffer is meant for `np.frombuffer` on the machine that produced it, not for the wire.
-    fn ids_of_bytes<'py>(&self, py: Python<'py>, keys: Vec<PyBackedStr>) -> Bound<'py, PyBytes> {
+    fn ids_of_bytes<'py>(&self, py: Python<'py>, keys: Keys<'_>) -> PyResult<Bound<'py, PyBytes>> {
+        let keys = keys.strs()?;
         let packed = py.detach(|| {
             let mut out = Vec::with_capacity(keys.len() * 8);
             for k in &keys {
@@ -315,7 +369,7 @@ impl PyStringIndex {
             }
             out
         });
-        PyBytes::new(py, &packed)
+        Ok(PyBytes::new(py, &packed))
     }
 
     /// Batched `id` over an Arrow `utf8` / `large_utf8` column — a pyarrow `Array` or
@@ -360,12 +414,8 @@ impl PyStringIndex {
     ///
     /// A read-only, strided or mistyped buffer is a `BufferError` (a `uint32` array handed to this
     /// index is refused rather than half-filled); one shorter than `keys` is a `ValueError`.
-    fn ids_into(
-        &self,
-        py: Python<'_>,
-        keys: Vec<PyBackedStr>,
-        out: &Bound<'_, PyAny>,
-    ) -> PyResult<()> {
+    fn ids_into(&self, py: Python<'_>, keys: Keys<'_>, out: &Bound<'_, PyAny>) -> PyResult<()> {
+        let keys = keys.strs()?;
         if keys.is_empty() {
             return writable_buffer(out);
         }
@@ -956,8 +1006,9 @@ impl PyPerfectHashIndex {
     }
 
     /// Batched `id`: one call for many keys, aligned with `keys` (`None` where absent).
-    fn ids_of(&self, py: Python<'_>, keys: Vec<PyBackedStr>) -> Vec<Option<u32>> {
-        py.detach(|| self.inner.ids_of(&keys))
+    fn ids_of(&self, py: Python<'_>, keys: Keys<'_>) -> PyResult<Vec<Option<u32>>> {
+        let keys = keys.strs()?;
+        Ok(py.detach(|| self.inner.ids_of(&keys)))
     }
 
     /// Batched `id` packed into a `bytes` buffer instead of a list, for callers who hand the result
@@ -969,11 +1020,8 @@ impl PyPerfectHashIndex {
     ///
     /// Native endianness — unlike the blobs, which are little-endian everywhere — because the
     /// buffer is meant for `np.frombuffer` on the machine that produced it, not for the wire.
-    fn ids_of_bytes<'py>(
-        &self,
-        py: Python<'py>,
-        keys: Vec<PyBackedStr>,
-    ) -> PyResult<Bound<'py, PyBytes>> {
+    fn ids_of_bytes<'py>(&self, py: Python<'py>, keys: Keys<'_>) -> PyResult<Bound<'py, PyBytes>> {
+        let keys = keys.strs()?;
         if self.inner.len() > u32::MAX as usize {
             return Err(PyValueError::new_err(
                 "index holds more than u32::MAX keys, so MISSING_ID is a real id here; use ids_of",
@@ -1036,12 +1084,8 @@ impl PyPerfectHashIndex {
     ///
     /// A read-only, strided or mistyped buffer is a `BufferError` (a `uint64` array handed to this
     /// index is refused rather than half-filled); one shorter than `keys` is a `ValueError`.
-    fn ids_into(
-        &self,
-        py: Python<'_>,
-        keys: Vec<PyBackedStr>,
-        out: &Bound<'_, PyAny>,
-    ) -> PyResult<()> {
+    fn ids_into(&self, py: Python<'_>, keys: Keys<'_>, out: &Bound<'_, PyAny>) -> PyResult<()> {
+        let keys = keys.strs()?;
         if keys.is_empty() {
             return writable_buffer(out);
         }
@@ -1383,8 +1427,9 @@ impl PyCompactHashIndex {
     }
 
     /// Batched `id`: one call for many keys, aligned with `keys` (`None` where absent).
-    fn ids_of(&self, py: Python<'_>, keys: Vec<PyBackedStr>) -> Vec<Option<u32>> {
-        py.detach(|| self.inner.ids_of(&keys))
+    fn ids_of(&self, py: Python<'_>, keys: Keys<'_>) -> PyResult<Vec<Option<u32>>> {
+        let keys = keys.strs()?;
+        Ok(py.detach(|| self.inner.ids_of(&keys)))
     }
 
     /// Batched `id` packed into a `bytes` buffer instead of a list, for callers who hand the result
@@ -1396,11 +1441,8 @@ impl PyCompactHashIndex {
     ///
     /// Native endianness — unlike the blobs, which are little-endian everywhere — because the
     /// buffer is meant for `np.frombuffer` on the machine that produced it, not for the wire.
-    fn ids_of_bytes<'py>(
-        &self,
-        py: Python<'py>,
-        keys: Vec<PyBackedStr>,
-    ) -> PyResult<Bound<'py, PyBytes>> {
+    fn ids_of_bytes<'py>(&self, py: Python<'py>, keys: Keys<'_>) -> PyResult<Bound<'py, PyBytes>> {
+        let keys = keys.strs()?;
         if self.inner.len() > u32::MAX as usize {
             return Err(PyValueError::new_err(
                 "index holds more than u32::MAX keys, so MISSING_ID is a real id here; use ids_of",
@@ -1463,12 +1505,8 @@ impl PyCompactHashIndex {
     ///
     /// A read-only, strided or mistyped buffer is a `BufferError` (a `uint64` array handed to this
     /// index is refused rather than half-filled); one shorter than `keys` is a `ValueError`.
-    fn ids_into(
-        &self,
-        py: Python<'_>,
-        keys: Vec<PyBackedStr>,
-        out: &Bound<'_, PyAny>,
-    ) -> PyResult<()> {
+    fn ids_into(&self, py: Python<'_>, keys: Keys<'_>, out: &Bound<'_, PyAny>) -> PyResult<()> {
+        let keys = keys.strs()?;
         if keys.is_empty() {
             return writable_buffer(out);
         }
@@ -1657,14 +1695,16 @@ impl PyClosedHashIndex {
     }
 
     /// Batched `id`: one call for many keys, aligned with `keys`.
-    fn ids_of(&self, py: Python<'_>, keys: Vec<PyBackedStr>) -> Vec<u32> {
-        py.detach(|| self.inner.ids_of(&keys))
+    fn ids_of(&self, py: Python<'_>, keys: Keys<'_>) -> PyResult<Vec<u32>> {
+        let keys = keys.strs()?;
+        Ok(py.detach(|| self.inner.ids_of(&keys)))
     }
 
     /// Batched `id` packed into a `bytes` buffer instead of a list: one 4-byte native-endian item
     /// per key, aligned with `keys`, for `np.frombuffer(buf, dtype=index.ID_DTYPE)`. No item stands
     /// for an absent key, because this index never reports one.
-    fn ids_of_bytes<'py>(&self, py: Python<'py>, keys: Vec<PyBackedStr>) -> Bound<'py, PyBytes> {
+    fn ids_of_bytes<'py>(&self, py: Python<'py>, keys: Keys<'_>) -> PyResult<Bound<'py, PyBytes>> {
+        let keys = keys.strs()?;
         let packed = py.detach(|| {
             let mut out = Vec::with_capacity(keys.len() * 4);
             for id in self.inner.ids_of(&keys) {
@@ -1672,7 +1712,7 @@ impl PyClosedHashIndex {
             }
             out
         });
-        PyBytes::new(py, &packed)
+        Ok(PyBytes::new(py, &packed))
     }
 
     /// Batched `id` over an Arrow `utf8` / `large_utf8` column — a pyarrow `Array` or
@@ -1713,12 +1753,8 @@ impl PyClosedHashIndex {
     /// buffer of `ID_DTYPE` items at least `len(keys)` long; the first `len(keys)` items are
     /// written and the rest left as they were. A read-only, strided or mistyped buffer is a
     /// `BufferError`; one shorter than `keys` is a `ValueError`.
-    fn ids_into(
-        &self,
-        py: Python<'_>,
-        keys: Vec<PyBackedStr>,
-        out: &Bound<'_, PyAny>,
-    ) -> PyResult<()> {
+    fn ids_into(&self, py: Python<'_>, keys: Keys<'_>, out: &Bound<'_, PyAny>) -> PyResult<()> {
+        let keys = keys.strs()?;
         if keys.is_empty() {
             return writable_buffer(out);
         }
@@ -2092,14 +2128,16 @@ impl PyDictIndex {
     }
 
     /// Batched `id`: one call for many keys, aligned with `keys`, `None` where a key is absent.
-    fn ids_of(&self, py: Python<'_>, keys: Vec<PyBackedStr>) -> Vec<Option<u64>> {
-        py.detach(|| self.inner.ids_of(&keys))
+    fn ids_of(&self, py: Python<'_>, keys: Keys<'_>) -> PyResult<Vec<Option<u64>>> {
+        let keys = keys.strs()?;
+        Ok(py.detach(|| self.inner.ids_of(&keys)))
     }
 
     /// Batched `id` packed into a `bytes` buffer instead of a list: one 8-byte native-endian item
     /// per key, aligned with `keys`, `MISSING_ID` where a key is absent, for
     /// `np.frombuffer(buf, dtype=index.ID_DTYPE)`.
-    fn ids_of_bytes<'py>(&self, py: Python<'py>, keys: Vec<PyBackedStr>) -> Bound<'py, PyBytes> {
+    fn ids_of_bytes<'py>(&self, py: Python<'py>, keys: Keys<'_>) -> PyResult<Bound<'py, PyBytes>> {
+        let keys = keys.strs()?;
         let packed = py.detach(|| {
             let mut out = Vec::with_capacity(keys.len() * 8);
             for id in self.inner.ids_of(&keys) {
@@ -2107,7 +2145,7 @@ impl PyDictIndex {
             }
             out
         });
-        PyBytes::new(py, &packed)
+        Ok(PyBytes::new(py, &packed))
     }
 
     /// Batched `id` over an Arrow `utf8` / `large_utf8` column — a pyarrow `Array` or
@@ -2147,12 +2185,8 @@ impl PyDictIndex {
     /// buffer of `ID_DTYPE` items at least `len(keys)` long; the first `len(keys)` items are
     /// written and the rest left as they were. A read-only, strided or mistyped buffer is a
     /// `BufferError`; one shorter than `keys` is a `ValueError`.
-    fn ids_into(
-        &self,
-        py: Python<'_>,
-        keys: Vec<PyBackedStr>,
-        out: &Bound<'_, PyAny>,
-    ) -> PyResult<()> {
+    fn ids_into(&self, py: Python<'_>, keys: Keys<'_>, out: &Bound<'_, PyAny>) -> PyResult<()> {
+        let keys = keys.strs()?;
         if keys.is_empty() {
             return writable_buffer(out);
         }
@@ -2440,14 +2474,16 @@ impl PyHashedDictIndex {
     }
 
     /// Batched `id`: one call for many keys, aligned with `keys`, `None` where a key is absent.
-    fn ids_of(&self, py: Python<'_>, keys: Vec<PyBackedStr>) -> Vec<Option<u64>> {
-        py.detach(|| self.inner.ids_of(&keys))
+    fn ids_of(&self, py: Python<'_>, keys: Keys<'_>) -> PyResult<Vec<Option<u64>>> {
+        let keys = keys.strs()?;
+        Ok(py.detach(|| self.inner.ids_of(&keys)))
     }
 
     /// Batched `id` packed into a `bytes` buffer instead of a list: one 8-byte native-endian item
     /// per key, aligned with `keys`, `MISSING_ID` where a key is absent, for
     /// `np.frombuffer(buf, dtype=index.ID_DTYPE)`.
-    fn ids_of_bytes<'py>(&self, py: Python<'py>, keys: Vec<PyBackedStr>) -> Bound<'py, PyBytes> {
+    fn ids_of_bytes<'py>(&self, py: Python<'py>, keys: Keys<'_>) -> PyResult<Bound<'py, PyBytes>> {
+        let keys = keys.strs()?;
         let packed = py.detach(|| {
             let mut out = Vec::with_capacity(keys.len() * 8);
             for id in self.inner.ids_of(&keys) {
@@ -2455,7 +2491,7 @@ impl PyHashedDictIndex {
             }
             out
         });
-        PyBytes::new(py, &packed)
+        Ok(PyBytes::new(py, &packed))
     }
 
     /// Batched `id` over an Arrow `utf8` / `large_utf8` column, packed like `ids_of_bytes`: one
@@ -2491,12 +2527,8 @@ impl PyHashedDictIndex {
     /// `ids_of_bytes` written into memory the caller owns: `out` is any writable C-contiguous
     /// buffer of `ID_DTYPE` items at least `len(keys)` long. A read-only, strided or mistyped
     /// buffer is a `BufferError`; one shorter than `keys` is a `ValueError`.
-    fn ids_into(
-        &self,
-        py: Python<'_>,
-        keys: Vec<PyBackedStr>,
-        out: &Bound<'_, PyAny>,
-    ) -> PyResult<()> {
+    fn ids_into(&self, py: Python<'_>, keys: Keys<'_>, out: &Bound<'_, PyAny>) -> PyResult<()> {
+        let keys = keys.strs()?;
         if keys.is_empty() {
             return writable_buffer(out);
         }
@@ -2698,8 +2730,9 @@ impl PyDoubleArrayIndex {
     }
 
     /// Batched `id`: one call for many keys, aligned with `keys`, `None` where a key is absent.
-    fn ids_of(&self, py: Python<'_>, keys: Vec<PyBackedStr>) -> Vec<Option<u64>> {
-        py.detach(|| keys.iter().map(|k| self.inner.id(k)).collect())
+    fn ids_of(&self, py: Python<'_>, keys: Keys<'_>) -> PyResult<Vec<Option<u64>>> {
+        let keys = keys.strs()?;
+        Ok(py.detach(|| keys.iter().map(|k| self.inner.id(k)).collect()))
     }
 
     /// Every key that is a **prefix of `query`**, shortest first. This is the dictionary-matching

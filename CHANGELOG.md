@@ -51,6 +51,16 @@ All notable changes to this project are documented here. The format follows
   half of `labels=True` keeps 5.0's factor, under which paths, English titles and URLs come out
   smallest, so its labelled blobs are 5.0's byte for byte.
 
+- **Python's batch lookups take no reference per key.** `ids_of`, `ids_of_bytes` and `ids_into`
+  held each key through a `PyBackedStr`, one reference taken through the list's iterator and one
+  given back after the lookups; they now hold the keys through one tuple — a `tuple` as it is, a
+  `list` copied by CPython — and borrow each key's UTF-8 from it. Over a list of 200 000 words,
+  46–52 fewer instructions a key, counted and not yet timed: `ClosedHashIndex.ids_of` 490.6 →
+  444.5 (−9.4 %), `PerfectHashIndex` −7.9 %, `CompactHashIndex` −8.8 %, `DoubleArrayIndex`
+  −7.6 %, `StringIndex` −3.6 %, `DictIndex` −1.8 %. Any other sequence is read as before, and
+  every refusal (a `str`, a non-sequence, an item that is not a `str`) is the same exception with
+  the same message.
+
 ## [5.0.0] — 2026-11-06
 
 ### Deprecated
