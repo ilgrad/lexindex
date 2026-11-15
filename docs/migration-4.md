@@ -47,7 +47,7 @@ with open("keys.txt", "w", encoding="utf-8") as out:
         out.write(old.key(i) + "\n")
 ```
 
-```rust
+```ignore
 // with lexindex 3.0.0 as the dependency
 let old = lexindex::DictIndex::load("catalog.bdx")?;
 let mut out = std::io::BufWriter::new(std::fs::File::create("keys.txt")?);

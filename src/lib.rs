@@ -376,6 +376,16 @@ struct ReadmeDoctests;
 #[doc = include_str!("../docs/usage.md")]
 struct UsageDoctests;
 
+// And the migration guides: their 5.0 code runs, and a block that shows the old API beside the new
+// is fenced `ignore`, which rustdoc skips and the docs site highlights as Rust (`mkdocs.yml`).
+#[cfg(all(doctest, feature = "mph", feature = "mmap"))]
+#[doc = include_str!("../docs/migration-4.md")]
+struct Migration4Doctests;
+
+#[cfg(all(doctest, feature = "mph", feature = "mmap"))]
+#[doc = include_str!("../docs/migration-5.md")]
+struct Migration5Doctests;
+
 use std::fmt;
 
 /// Errors from building, querying, or (de)serialising an index.

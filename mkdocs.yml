@@ -28,7 +28,11 @@ theme:
 markdown_extensions:
   - admonition
   - pymdownx.details
-  - pymdownx.highlight: { anchor_linenums: true }
+  # `ignore` is the fence rustdoc compiles nothing from: the migration guides show the old API in
+  # it, beside the new, and are doctests. Highlighted as the Rust it is.
+  - pymdownx.highlight:
+      anchor_linenums: true
+      extend_pygments_lang: [{ name: ignore, lang: rust }]
   - pymdownx.superfences
   - pymdownx.inlinehilite
   - pymdownx.snippets: { base_path: ["."], check_paths: true }
