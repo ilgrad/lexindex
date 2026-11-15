@@ -1,0 +1,50 @@
+name: instruction counts
+
+# Every build and load `bench/growth` runs, counted by callgrind on generated keys at 2^16 and 2^17,
+# for the pull request's base and its head in one job (`bench/growth/ci.sh`). A count is exact on
+# any runner, so this fails a change that makes a phase retire more than 2 % more instructions a key
+# than the base, or whose count a key grows more than 10 % from n to 2n, without a quiet machine.
+on:
+  pull_request:
+    paths:
+      - src/**
+      - bench/growth/**
+      - Cargo.toml
+      - .github/workflows/growth.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: growth-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  counts:
+    name: instructions a key, base against head (callgrind)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master
+        with:
+          toolchain: stable
+      - name: install valgrind
+        run: sudo apt-get update && sudo apt-get install -y valgrind
+      # Both binaries are the head's harness: the base's library under it is all that differs, so
+      # a harness change cannot pass for a library one. A dispatch compares against main.
+      - name: build the harness over the base's library and the head's
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || 'origin/main' }}
+        run: |
+          set -euo pipefail
+          base=$RUNNER_TEMP/base
+          git worktree add --detach "$base" "$(git merge-base HEAD "$BASE")"
+          rm -rf "${base:?}/bench/growth/src"
+          cp -r bench/growth/src bench/growth/Cargo.toml "$base/bench/growth/"
+          cargo build --release --manifest-path bench/growth/Cargo.toml
+          cargo build --release --manifest-path "$base/bench/growth/Cargo.toml"
+      - name: count and compare
+        run: bench/growth/ci.sh "$RUNNER_TEMP/base/bench/growth/target/release/growth" bench/growth/target/release/growth
