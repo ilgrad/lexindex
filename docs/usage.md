@@ -392,6 +392,7 @@ the command line, which take UTF-8, and the Polars plugin, which reads `String` 
 
 ## `ClosedHashIndex` — the perfect hash and nothing else
 
+<!-- fence setup: open("vocab.txt", "w").write("the\nof\nand\nto\n") -->
 ```python
 from lexindex import ClosedHashIndex
 
@@ -421,7 +422,7 @@ has `[]`, `in` and `get`, and its fingerprints are what let it raise.
 
 ## `DictIndex` — ordered, every key stored, 51 % below `StringIndex`
 
-<!-- fence setup: words_list = ["apple", "banana", "cherry"]; path_list = ["/usr/lib", "/usr/share"]; open("words.txt", "w").write("apple\nbanana\n") -->
+<!-- fence setup: words_list = ["apple", "banana", "cherry"]; sorted_words = sorted(words_list); path_list = ["/usr/lib", "/usr/share"]; open("words.txt", "w").write("apple\nbanana\n") -->
 ```python
 from lexindex import DictIndex
 
