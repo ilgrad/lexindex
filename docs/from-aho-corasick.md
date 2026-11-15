@@ -77,7 +77,9 @@ contract, on `DoubleArrayIndex` and `StringIndex`:
   moves one character on.
 - With `word_boundary=True` a match starts and ends at a non-word character or an edge of the text,
   and the longest key that does both wins. A word character is a Unicode letter or digit, or `_`.
-  flashtext's are the 63 ASCII ones, so on text outside ASCII the two can disagree.
+  flashtext's are the 63 ASCII ones, so on text outside ASCII the two can disagree. Han and kana
+  are letters, so inside a run of Chinese or Japanese `word_boundary=True` finds only a key
+  spanning the whole run: use `word_boundary=False` for a script written without spaces.
 - No case folding: see [case](#case).
 - The worst case is the length of the text times the length of the longest key.
 - `DictIndex` does not offer it; it keeps `longest_prefix`.

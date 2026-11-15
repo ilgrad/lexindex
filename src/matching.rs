@@ -13,7 +13,11 @@ pub enum MatchBoundary {
     Any,
     /// Between words only: the character before a match and the character after it are not word
     /// characters, or are past an edge of the text. A word character is one that is alphanumeric
-    /// in Unicode, or `_` — the test flashtext applies. No case is folded.
+    /// in Unicode (the properties Alphabetic and Numeric), or `_`; flashtext's default is the 63
+    /// ASCII characters `[A-Za-z0-9_]`, so outside ASCII the two differ. Han and kana are
+    /// alphanumeric, so a run of Chinese or Japanese is one word: `Word` finds a key in it only
+    /// when the key spans the whole run, and [`Any`](Self::Any) is the boundary for a script
+    /// written without spaces. No case is folded.
     Word,
 }
 

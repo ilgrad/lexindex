@@ -442,7 +442,9 @@ impl StringIndex {
     /// and a start where no key begins moves one character on. The matches do not overlap and come
     /// in text order; the empty key is never one. Under [`MatchBoundary::Word`] a match must also
     /// begin and end beside a non-word character or an edge of the text, and the longest key that
-    /// does both wins.
+    /// does both wins. A word character is alphanumeric in Unicode, or `_`: a run of Chinese or
+    /// Japanese is one word, so for a script written without spaces the boundary is
+    /// [`MatchBoundary::Any`].
     ///
     /// This is a prefix walk from each start, not an Aho-Corasick automaton: the worst case is the
     /// text's length times the longest key's, reached by a text that keeps almost matching a long key.

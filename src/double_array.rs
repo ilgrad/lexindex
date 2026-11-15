@@ -1033,7 +1033,9 @@ impl DoubleArrayIndex {
     /// and a start where no key begins moves one character on. The matches do not overlap and come
     /// in text order; the empty key is never one. Under [`MatchBoundary::Word`] a match must also
     /// begin and end beside a non-word character or an edge of the text, and the longest key that
-    /// does both wins.
+    /// does both wins. A word character is alphanumeric in Unicode, or `_`: a run of Chinese or
+    /// Japanese is one word, so for a script written without spaces the boundary is
+    /// [`MatchBoundary::Any`].
     ///
     /// Each character is decoded and looked up once, as in
     /// [`for_each_occurrence`](Self::for_each_occurrence); a walk from a start is still one load a

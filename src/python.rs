@@ -644,10 +644,13 @@ impl PyStringIndex {
     /// end, and a start where no key begins moves one character on. The matches do not overlap
     /// and come in text order; offsets count characters, as a `str` is indexed; the empty key is
     /// never one. With `word_boundary=True` a match must also begin and end beside a
-    /// character that is not a word character (alphanumeric, or `_`) or at an edge of the text,
-    /// and the longest key that does both wins. No case is folded: `casefold()` the keys and the
-    /// text alike for a match that ignores case. The worst case is the text's length times the
-    /// longest key's: this is a walk from each start, not an Aho-Corasick automaton.
+    /// character that is not a word character (alphanumeric in Unicode, or `_`) or at an edge of
+    /// the text, and the longest key that does both wins. Han and kana are alphanumeric, so inside
+    /// a run of Chinese or Japanese `word_boundary=True` finds only a key spanning the whole run:
+    /// use `word_boundary=False` for a script written without spaces. No case is folded:
+    /// `casefold()` the keys and the text alike for a match that ignores case. The worst case is
+    /// the text's length times the longest key's: this is a walk from each start, not an
+    /// Aho-Corasick automaton.
     #[pyo3(signature = (text, *, word_boundary=false))]
     fn matches(&self, py: Python<'_>, text: &str, word_boundary: bool) -> Vec<(usize, usize, u64)> {
         py.detach(|| {
@@ -3045,10 +3048,13 @@ impl PyDoubleArrayIndex {
     /// end, and a start where no key begins moves one character on. The matches do not overlap
     /// and come in text order; offsets count characters, as a `str` is indexed; the empty key is
     /// never one. With `word_boundary=True` a match must also begin and end beside a
-    /// character that is not a word character (alphanumeric, or `_`) or at an edge of the text,
-    /// and the longest key that does both wins. No case is folded: `casefold()` the keys and the
-    /// text alike for a match that ignores case. The worst case is the text's length times the
-    /// longest key's: this is a walk from each start, not an Aho-Corasick automaton.
+    /// character that is not a word character (alphanumeric in Unicode, or `_`) or at an edge of
+    /// the text, and the longest key that does both wins. Han and kana are alphanumeric, so inside
+    /// a run of Chinese or Japanese `word_boundary=True` finds only a key spanning the whole run:
+    /// use `word_boundary=False` for a script written without spaces. No case is folded:
+    /// `casefold()` the keys and the text alike for a match that ignores case. The worst case is
+    /// the text's length times the longest key's: this is a walk from each start, not an
+    /// Aho-Corasick automaton.
     #[pyo3(signature = (text, *, word_boundary=false))]
     fn matches(&self, py: Python<'_>, text: &str, word_boundary: bool) -> Vec<(usize, usize, u64)> {
         py.detach(|| {
