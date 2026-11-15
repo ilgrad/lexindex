@@ -82,14 +82,14 @@ jobs:
   # The release workflow ships wheels for Windows and macOS, so their platform-specific code paths
   # — `save`'s rename-over-existing and permission handling, mmap — deserve a test run, not just a
   # cross-build. Tests only: fmt/clippy/audit/coverage are platform-independent and stay on the
-  # Linux job above.
+  # Linux job above. aarch64 Linux too: its wheels ship, and no test ran there.
   rust-platforms:
     name: rust test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-15]
+        os: [windows-latest, macos-15, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master
@@ -187,6 +187,37 @@ jobs:
           wheel="${wheels[0]}"
           uv run --python ${{ matrix.python-version }} --with mypy --with "$wheel" \
             python -m mypy.stubtest lexindex
+
+  # The bindings' tests on the two other platforms the wheels ship for: paths, file replacement,
+  # memory maps and process spawning differ there, and `python-test` above runs on Linux only.
+  # One interpreter each; the version matrix stays on Linux.
+  python-platforms:
+    name: python (pytest · ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: false
+      - name: build abi3 wheel
+        run: uv run --python 3.13 --with maturin maturin build --release --out dist
+      - name: pytest
+        shell: bash
+        env:
+          LEXINDEX_REQUIRE_NUMPY: "1"
+        run: |
+          wheels=(dist/*.whl)
+          wheel="${wheels[0]}"
+          uv run --python 3.13 --with pytest --with numpy --with pyarrow --with "$wheel" \
+            pytest tests/test_python.py -q
 
   # The free-threaded build needs its own wheel: the module declares `Py_MOD_GIL_NOT_USED`, and the
   # abi3 wheel `python-build` produces will not load on a free-threaded interpreter at all. 3.14t has

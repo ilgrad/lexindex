@@ -115,15 +115,15 @@ jobs:
       fail-fast: false
       matrix:
         platform:
-          # `smoke`: the wheel can execute on this runner (native target), so install and run it.
+          # Every row builds on a runner of its own architecture, so every wheel is installed and
+          # run before it ships (`smoke`).
           - { runner: ubuntu-latest, target: x86_64, smoke: true }
-          - { runner: ubuntu-latest, target: aarch64 }
-          # musl wheels for Alpine / musl-based (distroless) containers
-          - { runner: ubuntu-latest, target: x86_64, manylinux: musllinux_1_2 }
-          - { runner: ubuntu-latest, target: aarch64, manylinux: musllinux_1_2 }
-          # macOS x86_64 is cross-built on the arm64 macos-15 runner: dedicated Intel (macos-13)
-          # runners are scarce/deprecated. abi3 needs no interpreter at build time, so this is sound.
-          - { runner: macos-15, target: x86_64 }
+          - { runner: ubuntu-24.04-arm, target: aarch64, smoke: true }
+          # musl wheels for Alpine / musl-based (distroless) containers. The runner's glibc
+          # interpreter will not install one, so the smoke test runs it in an Alpine container.
+          - { runner: ubuntu-latest, target: x86_64, manylinux: musllinux_1_2, smoke: true }
+          - { runner: ubuntu-24.04-arm, target: aarch64, manylinux: musllinux_1_2, smoke: true }
+          - { runner: macos-15-intel, target: x86_64, smoke: true }
           - { runner: macos-15, target: aarch64, smoke: true }
           - { runner: windows-latest, target: x64, smoke: true }
     steps:
@@ -144,10 +144,10 @@ jobs:
       - name: smoke test the wheel
         if: matrix.platform.smoke
         shell: bash
+        env:
+          MANYLINUX: ${{ matrix.platform.manylinux }}
         run: |
-          python -m pip install --no-index --find-links dist lexindex
-          cd "$RUNNER_TEMP"
-          python - <<'EOF'
+          cat > "$RUNNER_TEMP/smoke.py" <<'EOF'
           import lexindex
           idx = lexindex.StringIndex(["banana", "apple"])
           assert idx.id("apple") == 0 and idx.key(1) == "banana"
@@ -172,9 +172,20 @@ jobs:
           assert m.occurrences("\u5317\u4eac\u5927\u5b66\u751f") == [(0, 2, 0), (0, 4, 1), (2, 4, 2)]
           print("smoke ok:", lexindex.__version__)
           EOF
-          # The command line the wheel carries, both ways a pip install runs it.
+          # The script, then the command line the wheel carries, both ways a pip install runs it.
+          cat > "$RUNNER_TEMP/smoke.sh" <<'EOF'
+          python -m pip install --no-index --find-links "$1" lexindex
+          cd "$2"
+          python smoke.py
           python -m lexindex --version
           lexindex --version
+          EOF
+          if [ "$MANYLINUX" = musllinux_1_2 ]; then
+            docker run --rm -v "$PWD/dist:/dist:ro" -v "$RUNNER_TEMP:/smoke" python:3-alpine \
+              sh -e /smoke/smoke.sh /dist /smoke
+          else
+            sh -e "$RUNNER_TEMP/smoke.sh" dist "$RUNNER_TEMP"
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheels-${{ matrix.platform.runner }}-${{ matrix.platform.target }}-${{ matrix.platform.manylinux || 'auto' }}
@@ -200,7 +211,8 @@ jobs:
         python: ["3.14t", "3.15t"]
         platform:
           - { runner: ubuntu-latest, target: x86_64, smoke: true }
-          - { runner: ubuntu-latest, target: aarch64 }
+          - { runner: ubuntu-24.04-arm, target: aarch64, smoke: true }
+          # Not smoke-tested: Alpine has no free-threaded interpreter to run them with.
           - { runner: ubuntu-latest, target: x86_64, manylinux: musllinux_1_2 }
           - { runner: ubuntu-latest, target: aarch64, manylinux: musllinux_1_2 }
           - { runner: macos-15, target: aarch64, smoke: true }
