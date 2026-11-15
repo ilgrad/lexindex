@@ -87,7 +87,8 @@ where the key count, the mean length and both shared-prefix distances are counte
 than sampled; only the three unmeasurable constants still come from a sample, and that sample is
 the hash draw above, which does not depend on the corpus being in hand. So it is not an
 approximation of `plan`: on a 925 MB, 7 343 721-line path list the two print the **same ladder to
-the byte**, at 0.27 GB of resident memory against 1.30 and in less wall time. The runs go in a
+the byte**, at a peak of 277 MiB resident against 1 387 MiB
+([`plan-file-rss-2026-11-15-arz-7e28003.txt`](https://github.com/ilgrad/lexindex/blob/main/bench/results/plan-file-rss-2026-11-15-arz-7e28003.txt)). The runs go in a
 directory beside the file and are removed however the call ends, so that directory must be
 writable.
 
@@ -880,8 +881,10 @@ fits in one run — 296 MB against 1 205, 19 s against 24 — and the blobs are 
 
 Cargo features: `mph` (default) adds `PerfectHashIndex`, `CompactHashIndex`, `ClosedHashIndex` and
 `HashedDictIndex`; `mmap` (default) adds `load_mmap`; `--no-default-features` is an `fst`-only build
-(`StringIndex`, `DictIndex`, `DoubleArrayIndex` and `Overlay`, no extra dependencies). All of them compile for 32-bit targets,
-`wasm32-unknown-unknown` included — leave `mmap` off there, since there is nothing to memory-map.
+(`StringIndex`, `DictIndex`, `DoubleArrayIndex` and `Overlay`, no extra dependencies). CI
+type-checks the default features and the `fst`-only set for 32-bit x86, and the `fst`-only set and
+`mph` alone for `wasm32-unknown-unknown` — leave `mmap` off there, since there is nothing to
+memory-map. Nothing runs on either target in CI, and `python` and `capi` are not checked there.
 
 ### Editing without a rebuild — `Overlay`
 
