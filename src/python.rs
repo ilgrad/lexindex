@@ -116,11 +116,26 @@ impl Keys<'_> {
         Ok(out)
     }
 
-    /// Every key's bytes for the two indexes that store no key: a `str`'s UTF-8 borrowed from the
-    /// tuple, anything else extracted as a [`ByteKey`], which takes a reference to a `bytes` key,
-    /// and a `TypeError` for an item that is neither.
+    /// Every key's bytes for the two indexes that store no key. A batch of `str`s alone is read as
+    /// [`strs`](Self::strs) reads it; one holding anything else is read again, key by key, as
+    /// [`mixed`](Self::mixed) reads it. One `Vec` of either kind keeps the per-key branch between
+    /// a `str` and a `bytes` key out of an all-`str` batch's lookups.
     #[cfg(feature = "mph")]
-    fn bytes(&self) -> PyResult<Vec<KeyBytes<'_>>> {
+    fn bytes(&self) -> PyResult<ByteKeys<'_>> {
+        let mut strs = Vec::with_capacity(self.0.len());
+        for key in self.0.iter_borrowed() {
+            match key.cast::<PyString>() {
+                Ok(s) => strs.push(utf8(s)?),
+                Err(_) => return self.mixed().map(ByteKeys::Mixed),
+            }
+        }
+        Ok(ByteKeys::Strs(strs))
+    }
+
+    /// A `str`'s UTF-8 borrowed from the tuple, anything else extracted as a [`ByteKey`], which
+    /// takes a reference to a `bytes` key, and a `TypeError` for an item that is neither.
+    #[cfg(feature = "mph")]
+    fn mixed(&self) -> PyResult<Vec<KeyBytes<'_>>> {
         let mut out = Vec::with_capacity(self.0.len());
         for key in self.0.iter_borrowed() {
             out.push(match key.cast::<PyString>() {
@@ -148,7 +163,28 @@ fn utf8<'a>(key: Borrowed<'a, '_, PyString>) -> PyResult<&'a str> {
     })
 }
 
-/// One key of a batch over the two indexes that store no key: see [`Keys::bytes`].
+/// The keys of a batch over the two indexes that store no key: see [`Keys::bytes`].
+#[cfg(feature = "mph")]
+enum ByteKeys<'a> {
+    Strs(Vec<&'a str>),
+    Mixed(Vec<KeyBytes<'a>>),
+}
+
+#[cfg(feature = "mph")]
+impl ByteKeys<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Strs(keys) => keys.len(),
+            Self::Mixed(keys) => keys.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// One key of a batch that holds a key other than a `str`: see [`Keys::mixed`].
 #[cfg(feature = "mph")]
 enum KeyBytes<'a> {
     Borrowed(&'a str),
@@ -1570,7 +1606,7 @@ impl PyCompactHashIndex {
     /// Batched `id`: one call for many keys, aligned with `keys` (`None` where absent).
     fn ids_of(&self, py: Python<'_>, keys: Keys<'_>) -> PyResult<Vec<Option<u32>>> {
         let keys = keys.bytes()?;
-        Ok(py.detach(|| self.inner.ids_of_bytes(&keys)))
+        Ok(py.detach(|| self.ids_of_keys(&keys)))
     }
 
     /// Batched `id` packed into a `bytes` buffer instead of a list, for callers who hand the result
@@ -1594,7 +1630,7 @@ impl PyCompactHashIndex {
         }
         let packed = py.detach(|| {
             let mut out = Vec::with_capacity(keys.len() * 4);
-            for id in self.inner.ids_of_bytes(&keys) {
+            for id in self.ids_of_keys(&keys) {
                 out.extend_from_slice(&id.unwrap_or(u32::MAX).to_ne_bytes());
             }
             out
@@ -1661,8 +1697,7 @@ impl PyCompactHashIndex {
         }
         let sink = id_sink::<u32>(out, keys.len())?;
         let ids: Vec<u32> = py.detach(|| {
-            self.inner
-                .ids_of_bytes(&keys)
+            self.ids_of_keys(&keys)
                 .into_iter()
                 .map(|id| id.unwrap_or(u32::MAX))
                 .collect()
@@ -1771,6 +1806,14 @@ impl PyCompactHashIndex {
 }
 
 impl PyCompactHashIndex {
+    /// The lookup over a batch's keys, one loop for each kind of [`ByteKeys`].
+    fn ids_of_keys(&self, keys: &ByteKeys<'_>) -> Vec<Option<u32>> {
+        match keys {
+            ByteKeys::Strs(keys) => self.inner.ids_of_bytes(keys),
+            ByteKeys::Mixed(keys) => self.inner.ids_of_bytes(keys),
+        }
+    }
+
     /// The ids of every chunk in order, [`MISSING_ID`] where the column holds a null.
     fn arrow_ids(&self, py: Python<'_>, chunks: &[Utf8Chunk]) -> PyResult<Vec<u32>> {
         let inner = &self.inner;
@@ -1871,7 +1914,7 @@ impl PyClosedHashIndex {
     /// Batched `id`: one call for many keys, aligned with `keys`.
     fn ids_of(&self, py: Python<'_>, keys: Keys<'_>) -> PyResult<Vec<u32>> {
         let keys = keys.bytes()?;
-        Ok(py.detach(|| self.inner.ids_of_bytes(&keys)))
+        Ok(py.detach(|| self.ids_of_keys(&keys)))
     }
 
     /// Batched `id` packed into a `bytes` buffer instead of a list: one 4-byte native-endian item
@@ -1884,7 +1927,7 @@ impl PyClosedHashIndex {
         let keys = keys.bytes()?;
         let packed = py.detach(|| {
             let mut out = Vec::with_capacity(keys.len() * 4);
-            for id in self.inner.ids_of_bytes(&keys) {
+            for id in self.ids_of_keys(&keys) {
                 out.extend_from_slice(&id.to_ne_bytes());
             }
             out
@@ -1936,7 +1979,7 @@ impl PyClosedHashIndex {
             return writable_buffer(out);
         }
         let sink = id_sink::<u32>(out, keys.len())?;
-        let ids = py.detach(|| self.inner.ids_of_bytes(&keys));
+        let ids = py.detach(|| self.ids_of_keys(&keys));
         write_ids(&sink, &ids)
     }
 
@@ -3147,6 +3190,14 @@ fn no_keys() -> PyErr {
 type OverlayReduce<'py> = (Bound<'py, PyAny>, (Bound<'py, PyBytes>, Bound<'py, PyType>));
 
 impl PyClosedHashIndex {
+    /// The lookup over a batch's keys, one loop for each kind of [`ByteKeys`].
+    fn ids_of_keys(&self, keys: &ByteKeys<'_>) -> Vec<u32> {
+        match keys {
+            ByteKeys::Strs(keys) => self.inner.ids_of_bytes(keys),
+            ByteKeys::Mixed(keys) => self.inner.ids_of_bytes(keys),
+        }
+    }
+
     /// The ids of every chunk in order, [`MISSING_ID`] where the column holds a null.
     fn arrow_ids(&self, py: Python<'_>, chunks: &[Utf8Chunk]) -> PyResult<Vec<u32>> {
         if chunks.iter().any(Utf8Chunk::has_nulls) {

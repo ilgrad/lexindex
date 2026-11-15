@@ -91,13 +91,12 @@ All notable changes to this project are documented here. The format follows
   held each key through a `PyBackedStr`, one reference taken through the list's iterator and one
   given back after the lookups; they now hold the keys through one tuple — a `tuple` as it is, a
   `list` copied by CPython — and borrow each key's UTF-8 from it. Over a list of 200 000 words,
-  counted and not yet timed, `ids_of` runs 45–52 fewer instructions a key on four classes —
-  `PerfectHashIndex` −7.9 %, `DoubleArrayIndex` −7.6 %, `StringIndex` −3.6 %, `DictIndex`
-  −1.8 % — and 18–20 fewer on the two that take `bytes` keys too (above), whose batch holds a
-  key that is not a `str` apart: `ClosedHashIndex` 490.6 → 472.9 (−3.6 %), `CompactHashIndex`
-  549.3 → 529.0 (−3.7 %). Any other sequence is read as before, and every refusal (a `str`, a
-  non-sequence, an item that is not a `str`) is the same exception with the same message. On
-  those two, a `bytes` key still takes a reference, and an item that is neither is a `TypeError`.
+  45–56 fewer instructions a key, counted and not yet timed: `ClosedHashIndex.ids_of` 490.6 →
+  441.4 (−10.0 %), `CompactHashIndex` −10.1 %, `PerfectHashIndex` −7.9 %, `DoubleArrayIndex`
+  −7.6 %, `StringIndex` −3.6 %, `DictIndex` −1.8 %. Any other sequence is read as before, and
+  every refusal (a `str`, a non-sequence, an item that is not a `str`) is the same exception with
+  the same message. On `CompactHashIndex` and `ClosedHashIndex`, which take `bytes` keys too
+  (above), a `bytes` key still takes a reference, and an item that is neither is a `TypeError`.
 
 - **`CompactHashIndex` and `ClosedHashIndex` accept `bytes` keys in Python** where a `bytes` key
   was a `TypeError`, as above. An `int` is still one.
