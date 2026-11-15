@@ -65,24 +65,8 @@ lex = DoubleArrayIndex(names)
 labels = [gazetteer[name] for name in names]  # row i is id i
 
 
-def is_word(c: str) -> bool:
-    return c.isalnum() or c == "_"
-
-
 def entity_spans(text: str) -> list[tuple[int, int, str]]:
-    longest: dict[int, tuple[int, int]] = {}
-    for start, end, i in lex.occurrences(text):  # within a start, shortest first
-        before = start == 0 or not is_word(text[start - 1])
-        after = end == len(text) or not is_word(text[end])
-        if before and after:
-            longest[start] = (end, i)
-    spans, free = [], 0
-    for start in sorted(longest):
-        if start >= free:
-            end, i = longest[start]
-            spans.append((start, end, labels[i]))
-            free = end
-    return spans
+    return [(s, e, labels[i]) for s, e, i in lex.matches(text, word_boundary=True)]
 
 
 text = "The New York Times sent a reporter from New York to LA, not to Limassol."
@@ -90,8 +74,9 @@ found = [(text[s:e], label) for s, e, label in entity_spans(text)]
 assert found == [("New York Times", "ORG"), ("New York", "GPE"), ("LA", "GPE")]
 ```
 
-In 5.1, `lex.matches(text, word_boundary=True)` replaces the loop; its contract is on
-[the Aho–Corasick page](from-aho-corasick.md#matches-in-51).
+`matches` keeps, at each start, the longest key that starts and ends at a word boundary, and goes on
+after its end; its contract is on
+[the Aho–Corasick page](from-aho-corasick.md#the-longest-match-at-each-position).
 
 A spaCy `Doc`'s offsets are characters, as these are, so `doc.char_span(start, end, label=label)`
 takes each triple as it is and returns `None` where a span does not start and end on a token

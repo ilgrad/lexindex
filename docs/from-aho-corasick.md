@@ -6,12 +6,6 @@ same with `DoubleArrayIndex` (one load a character) and `StringIndex` (the same 
 slower), and the lexicon is a file that any process maps. This page maps the calls, shows how to
 keep the values the old structure held, and says where each one installs.
 
-!!! note "Waiting for `matches()`"
-    lexindex 5.0 reports every occurrence; the leftmost-longest, non-overlapping scan that
-    `iter_long` and `extract_keywords` do is a few lines of Python over it today
-    ([below](#the-longest-match-at-each-position-today)). A built-in `matches()` is planned for 5.1;
-    [its contract](#matches-in-51) is written here, and this page gets its example when it ships.
-
 ## What changes
 
 - **The lexicon is built once, from the whole list, and saved.** pyahocorasick adds words one at a
@@ -35,8 +29,8 @@ keep the values the old structure held, and says where each one installs.
 |---|---|---|---|
 | build | `a = Automaton(); a.add_word(word, value)` for each, then `a.make_automaton()` | `kp = KeywordProcessor(); kp.add_keyword(word, clean_name)` for each | `lex = DoubleArrayIndex(words)` |
 | every occurrence, overlapping | `a.iter(text)`: `(end_index, value)` | not offered | `lex.occurrences(text)`: `[(start, end, id)]`, starts ascending, shortest first |
-| the longest match at each position, not overlapping | `a.iter_long(text)` | `kp.extract_keywords(text, span_info=True)`, at word boundaries | today [a few lines over `occurrences`](#the-longest-match-at-each-position-today); 5.1: `matches(text)` |
-| the same, only at word boundaries | not offered | the default, with `[A-Za-z0-9_]` as word characters | 5.1: `matches(text, word_boundary=True)`, any Unicode letter or digit, or `_` |
+| the longest match at each position, not overlapping | `a.iter_long(text)` | `kp.extract_keywords(text, span_info=True)`, at word boundaries | `lex.matches(text)`: `[(start, end, id)]` ([below](#the-longest-match-at-each-position)) |
+| the same, only at word boundaries | not offered | the default, with `[A-Za-z0-9_]` as word characters | `lex.matches(text, word_boundary=True)`, any Unicode letter or digit, or `_` |
 | keys that are prefixes of a string | `a.longest_prefix(s)` gives the length of the longest | not offered | `lex.common_prefix(s)`, `lex.longest_prefix(s)` |
 | membership, a word's value | `word in a`, `a.get(word)` | `word in kp`, `kp.get_keyword(word)` | `word in lex`, `lex.id(word)`, then the array |
 | replace matches in the text | not offered | `kp.replace_keywords(text)` | not offered: join the text around the spans |
@@ -49,77 +43,32 @@ keep the values the old structure held, and says where each one installs.
 ([measured on Chinese text](benchmarks.md#on-chinese-running-text-from-rust-and-from-python)).
 `DoubleArrayIndex` holds at most 8 388 608 keys; `StringIndex` has no such limit.
 
-## The longest match at each position, today
+## The longest match at each position
 
-With 5.0, take the longest key at each start and skip past its end; a position with no key moves
-one character on. That is what `iter_long` does, and what `matches()` will do in 5.1.
+`matches` takes the longest key at each start and skips past its end; a position with no key moves
+one character on. That is what `iter_long` does:
 
 ```python
 from lexindex import DoubleArrayIndex
 
 lex = DoubleArrayIndex(["new", "new york", "york", "yorkshire", "shire"])
-
-
-def longest_matches(lex: DoubleArrayIndex, text: str) -> list[tuple[int, int, int]]:
-    longest: dict[int, tuple[int, int]] = {}
-    for start, end, i in lex.occurrences(text):  # within a start, shortest first
-        longest[start] = (end, i)
-    out, after = [], 0
-    for start in sorted(longest):
-        if start >= after:
-            end, i = longest[start]
-            out.append((start, end, i))
-            after = end
-    return out
-
-
 text = "new york and yorkshire"
-spans = longest_matches(lex, text)
-assert [text[s:e] for s, e, _ in spans] == ["new york", "yorkshire"]
+assert [text[s:e] for s, e, _ in lex.matches(text)] == ["new york", "yorkshire"]
 ```
 
-flashtext also wants a match to start and end at a word boundary. Keep, at each start, the
-longest key whose both ends are at one:
+flashtext also wants a match to start and end at a word boundary; `word_boundary=True` keeps, at
+each start, the longest key whose both ends are at one:
 
 ```python
 from lexindex import DoubleArrayIndex
 
 lex = DoubleArrayIndex(["york", "new york", "or"])
-
-
-def is_word(c: str) -> bool:
-    return c.isalnum() or c == "_"
-
-
-def longest_word_matches(lex: DoubleArrayIndex, text: str) -> list[tuple[int, int, int]]:
-    def at_boundary(start: int, end: int) -> bool:
-        before = start == 0 or not is_word(text[start - 1])
-        after = end == len(text) or not is_word(text[end])
-        return before and after
-
-    longest: dict[int, tuple[int, int]] = {}
-    for start, end, i in lex.occurrences(text):
-        if at_boundary(start, end):
-            longest[start] = (end, i)
-    out, after = [], 0
-    for start in sorted(longest):
-        if start >= after:
-            end, i = longest[start]
-            out.append((start, end, i))
-            after = end
-    return out
-
-
 text = "new york, not newyorker"
-assert [text[s:e] for s, e, _ in longest_word_matches(lex, text)] == ["new york"]
+assert [text[s:e] for s, e, _ in lex.matches(text, word_boundary=True)] == ["new york"]
 ```
 
-Both loops cost one `occurrences` call and a pass over its answer, so a text that holds many
-overlapping keys hands back a long list; `matches()` will not build it.
-
-## `matches()` in 5.1
-
-The contract fixed for the built-in, on `DoubleArrayIndex` and `StringIndex`:
+Unlike `occurrences`, `matches` builds no list of the overlapping keys it passes over. Its
+contract, on `DoubleArrayIndex` and `StringIndex`:
 
 - Python: `matches(text, *, word_boundary=False)` returns `[(start, end, id)]` with character
   offsets, as `occurrences` does. Rust: `for_each_match`, with byte offsets, as
@@ -210,9 +159,9 @@ A lexindex file is mapped, not read: every process that opens it shares the one 
 cache. pyahocorasick and flashtext hold the lexicon in each process's own heap; `ahocorasick.load`
 and `pickle.load` read a saved one back into it.
 
-Still to be timed, in the 5.1 measurement window: nanoseconds a character for `occurrences`,
-the longest-match scan and `matches()` against pyahocorasick's `iter` and `iter_long` and
-flashtext's `extract_keywords`, on English and on Chinese text, and the time to load each lexicon.
+Still to be timed, in the 5.1 measurement window: nanoseconds a character for `occurrences` and
+`matches()` against pyahocorasick's `iter` and `iter_long` and flashtext's `extract_keywords`, on
+English and on Chinese text, and the time to load each lexicon.
 
 ## Installing
 
