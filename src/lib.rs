@@ -80,7 +80,9 @@ mod charcode;
 mod mphf;
 mod pages;
 /// The key hash the hash indexes feed it, for the same harness to hash string keys the way
-/// `ClosedHashIndex` does. A measurement export on the same terms.
+/// `ClosedHashIndex` does: the slot hash of `CompactHashIndex`, `ClosedHashIndex`,
+/// `HashedDictIndex`, and of a `PerfectHashIndex` on `HashRevision::Shared`, not of one on
+/// `HashRevision::Own`. A measurement export on the same terms.
 #[cfg(feature = "bench-mphf")]
 #[doc(hidden)]
 pub use hash::hash_key_bytes;
@@ -154,7 +156,7 @@ pub use compact_hash::CompactHashIndex;
 pub use hashed_dict::HashedDictIndex;
 #[cfg(feature = "mph")]
 #[cfg_attr(docsrs, doc(cfg(feature = "mph")))]
-pub use perfect_hash::PerfectHashIndex;
+pub use perfect_hash::{HashRevision, PerfectHashIndex, PerfectHashOptions};
 
 #[cfg(feature = "python")]
 mod python;
@@ -236,6 +238,14 @@ pub mod fuzzing {
     /// arena of offsets.
     pub fn parse_perfect_frame(bytes: &[u8], verify: bool) -> bool {
         crate::PerfectHashIndex::fuzz_parse_frame(bytes, verify)
+    }
+
+    /// Load a `PerfectHashIndex` blob both ways and query what loaded; `true` if the checked way
+    /// did. A `BMPA` blob's ranks and its rank → slot table are bounded where a query reads them,
+    /// not at load, so this target queries: ids inside `[0, n)` from `id`, `id_unchecked` and
+    /// `ids_of`, `ids_of` agreeing with `id`, and `key` on any id.
+    pub fn load_perfect(bytes: &[u8]) -> bool {
+        crate::PerfectHashIndex::fuzz_load_and_query(bytes)
     }
 
     /// Load a standalone `MPH2` (or 1.0's `MPH1`) blob and query the table it produced.

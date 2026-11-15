@@ -16,9 +16,9 @@
 //! is almost always empty and costs nothing on the hot path.
 
 use crate::IndexError;
-use crate::arena::StringArena;
+use crate::arena::{StringArena, rank_bits, rank_bytes};
 use crate::blob::SharedBytes;
-use crate::hash::{hash_key, hash_key_bytes, hash_pair, hash_pair_bytes};
+use crate::hash::{hash_key_bytes, hash_pair_bytes, own_hash_key_bytes, own_hash_pair_bytes};
 use crate::mphf::Mphf;
 
 /// Every format before this one embedded `ptr_hash`'s `epserde` image, whose private fields no
@@ -35,28 +35,338 @@ const MAGIC_V9: &[u8; 4] = b"BMP9";
 const MAGIC_V8: &[u8; 4] = b"BMP8";
 const HEADER_V5: usize = 36;
 const CHECKED_V5: usize = 32;
+/// 5.2's revision, written only when a build asks for what `BMP9` cannot hold: the index's own
+/// hash, ids in key order, or both. `[magic 4][n u64][mph_len u64][side_len u32][flags u8]
+/// [rank_bytes u8][0 u16][payload u64][check u32]`, then `BMP9`'s sections with the rank → slot
+/// table between the arena and the side table. A reader from before it refuses the magic.
+const MAGIC_VA: &[u8; 4] = b"BMPA";
+const HEADER_VA: usize = 40;
+const CHECKED_VA: usize = 36;
+/// Flags of a `BMPA` header. A blob that sets neither of the first two is a `BMP9` blob under
+/// another magic, and is refused rather than read two ways.
+const OWN_HASH: u8 = 1;
+const SORTED_IDS: u8 = 2;
+const KEY_LOOKUP: u8 = 4;
+/// Zero bytes behind the rank → slot table, so that the eight-byte read of its last entry stays in
+/// the table.
+const INVERSE_PAD: usize = 7;
 const SIDE_ENTRY: usize = 12; // hash u64 + id u32
 /// "No key assigned to this slot yet" while a build fills its slot → key-index table. Never a real
 /// index: `build` rejects `n > u32::MAX`, so the largest index a key can have is `u32::MAX - 1`.
 const NO_KEY: u32 = u32::MAX;
 
-/// The v5 header, from the four values that vary. Shared by [`PerfectHashIndex::to_bytes`] and the
-/// streaming [`build_to_file`](PerfectHashIndex::build_to_file), which assembles the same blob
-/// without ever holding the index — one writer of this layout, so the two cannot drift.
-fn header_bytes(n: usize, mph_len: usize, side_len: usize, payload: u64) -> [u8; HEADER_V5] {
-    let mut header = [0u8; HEADER_V5];
-    header[0..4].copy_from_slice(MAGIC_V9);
-    header[4..12].copy_from_slice(&(n as u64).to_le_bytes());
-    header[12..20].copy_from_slice(&(mph_len as u64).to_le_bytes());
-    header[20..24].copy_from_slice(&(side_len as u32).to_le_bytes());
-    header[24..32].copy_from_slice(&payload.to_le_bytes());
-    let check = crate::blob::hash_bytes(&header[..CHECKED_V5]) as u32;
-    header[CHECKED_V5..].copy_from_slice(&check.to_le_bytes());
+/// The header, from the values that vary: `BMP9`'s when `flags` is zero, `BMPA`'s otherwise. Shared
+/// by [`PerfectHashIndex::to_bytes`] and the streaming
+/// [`build_to_file`](PerfectHashIndex::build_to_file), which assembles the same blob without ever
+/// holding the index — one writer of this layout, so the two cannot drift.
+fn header_bytes(flags: u8, n: usize, mph_len: usize, side_len: usize, payload: u64) -> Vec<u8> {
+    let (magic, checked) = if flags == 0 {
+        (MAGIC_V9, CHECKED_V5)
+    } else {
+        (MAGIC_VA, CHECKED_VA)
+    };
+    let mut header = Vec::with_capacity(checked + 4);
+    header.extend_from_slice(magic);
+    header.extend_from_slice(&(n as u64).to_le_bytes());
+    header.extend_from_slice(&(mph_len as u64).to_le_bytes());
+    header.extend_from_slice(&(side_len as u32).to_le_bytes());
+    if flags != 0 {
+        let rank_w = if flags & SORTED_IDS != 0 {
+            rank_bytes(n)
+        } else {
+            0
+        };
+        header.extend_from_slice(&[flags, rank_w as u8, 0, 0]);
+    }
+    header.extend_from_slice(&payload.to_le_bytes());
+    let check = crate::blob::hash_bytes(&header[..checked]) as u32;
+    header.extend_from_slice(&check.to_le_bytes());
     header
 }
 
+/// Write the rank → slot table of `n` keys into `table`, zeroed and [`inverse_len`] long, from
+/// `(slot, rank)` pairs: [`rank_bits`] a slot, packed, then [`INVERSE_PAD`] zeros.
+fn fill_inverse(table: &mut [u8], n: usize, pairs: impl Iterator<Item = (usize, u32)>) {
+    let bits = u64::from(rank_bits(n));
+    for (slot, rank) in pairs {
+        let bit = u64::from(rank) * bits;
+        let at = (bit / 8) as usize;
+        let word = u64::from_le_bytes(table[at..at + 8].try_into().unwrap());
+        let word = word | (slot as u64) << (bit % 8);
+        table[at..at + 8].copy_from_slice(&word.to_le_bytes());
+    }
+}
+
+/// The rank → slot table of an index whose slots hold the ranks `order`, if `flags` ask for one.
+fn inverse_for(flags: u8, order: &[u32]) -> Option<SharedBytes> {
+    if flags & KEY_LOOKUP == 0 {
+        return None;
+    }
+    let n = order.len();
+    let mut table = vec![0u8; inverse_len(n).expect("a built index's table fits in memory")];
+    fill_inverse(&mut table, n, order.iter().copied().enumerate());
+    Some(SharedBytes::from_owned(table))
+}
+
+/// The length of the rank → slot table of `n` keys; `None` past the platform's `usize`.
+fn inverse_len(n: usize) -> Option<usize> {
+    n.checked_mul(rank_bits(n) as usize)?
+        .div_ceil(8)
+        .checked_add(INVERSE_PAD)
+}
+
+/// The slot whose key has rank `rank`, from a table [`inverse_table`] wrote for `n` keys.
+fn slot_of_rank(table: &[u8], n: usize, rank: usize) -> Option<usize> {
+    if rank >= n {
+        return None;
+    }
+    let bits = u64::from(rank_bits(n));
+    let bit = rank as u64 * bits;
+    let at = (bit / 8) as usize;
+    let word = u64::from_le_bytes(table[at..at + 8].try_into().unwrap());
+    Some(((word >> (bit % 8)) & ((1 << bits) - 1)) as usize)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Keys `run_lookup` has compared on this thread: what the bound on a run's compares is
+    /// tested against.
+    static RUN_COMPARES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Header + owned sections (MPH buffer, side buffer) of a serialised blob.
-type SerialisedParts = ([u8; HEADER_V5], Vec<u8>, Vec<u8>);
+type SerialisedParts = (Vec<u8>, Vec<u8>, Vec<u8>);
+
+/// The key hash a [`PerfectHashIndex`] is built on.
+///
+/// The hash is part of the blob: an index answers only under the hash it was built with, and a
+/// blob names its own, so a reader needs no option to load either.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum HashRevision {
+    /// 5.0's, which the four hash indexes share: what [`PerfectHashIndex::build`] uses, in a blob
+    /// every 5.x reads.
+    #[default]
+    Shared,
+    /// The index's own: 5.0's up to 16 bytes, 4.x's folded products above, which take fewer
+    /// instructions on a long key. It is weaker only where this index needs no strength, since
+    /// every lookup compares the key it lands on: keys of 97 bytes and more can be made to share
+    /// it at will, and such keys share a slot as a run sorted by key, which a lookup searches by
+    /// bisection. Its blob loads in 5.2 and later.
+    Own,
+}
+
+/// How [`PerfectHashIndex::build_with_options`] and
+/// [`build_to_file_with_options`](PerfectHashIndex::build_to_file_with_options) build. The
+/// default is what [`PerfectHashIndex::build`] does, and writes the blob it writes; any other
+/// choice of `sorted_ids` or `hash` writes a blob that 5.2 and later load.
+///
+/// ```
+/// use lexindex::{HashRevision, PerfectHashIndex, PerfectHashOptions};
+///
+/// let options = PerfectHashOptions::new()
+///     .with_sorted_ids(true)
+///     .with_hash(HashRevision::Own);
+/// let idx = PerfectHashIndex::build_with_options(["pear", "apple", "fig"], options)?;
+/// assert_eq!(idx.id("apple"), Some(0));
+/// assert_eq!(idx.id("fig"), Some(1));
+/// assert_eq!(idx.key(2), Some("pear"));
+/// assert_eq!(idx.options(), options);
+/// # Ok::<(), lexindex::IndexError>(())
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct PerfectHashOptions {
+    /// Ids in key order: a key's id is its rank among the keys, by bytes, as in
+    /// [`StringIndex`](crate::StringIndex). The rank is stored beside each key in the fewest whole
+    /// bytes that hold `n - 1` (three up to 16.7 M keys), and `id` reads it with the key it
+    /// compares. Off, ids are the perfect hash's slots.
+    pub sorted_ids: bool,
+    /// With sorted ids, keep the table from id to slot that [`PerfectHashIndex::key`] reads:
+    /// `⌈log₂ n⌉` bits a key. Off, `key` answers `None` and the index cannot be compacted under
+    /// an [`Overlay`](crate::Overlay). Without sorted ids the slot is the id, and this changes
+    /// nothing.
+    pub key_lookup: bool,
+    /// One byte a key that turns most misses away before the key is read — see
+    /// [`PerfectHashIndex::build_with_fingerprints`].
+    pub fingerprints: bool,
+    /// The key hash; see [`HashRevision`].
+    pub hash: HashRevision,
+}
+
+impl Default for PerfectHashOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PerfectHashOptions {
+    /// What [`PerfectHashIndex::build`] does: slot ids, the shared hash, no fingerprints.
+    pub const fn new() -> Self {
+        Self {
+            sorted_ids: false,
+            key_lookup: true,
+            fingerprints: false,
+            hash: HashRevision::Shared,
+        }
+    }
+
+    /// The same options with ids in key order or not.
+    pub const fn with_sorted_ids(self, sorted_ids: bool) -> Self {
+        Self { sorted_ids, ..self }
+    }
+
+    /// The same options, keeping the id → key table of sorted ids or not.
+    pub const fn with_key_lookup(self, key_lookup: bool) -> Self {
+        Self { key_lookup, ..self }
+    }
+
+    /// The same options with fingerprints or not.
+    pub const fn with_fingerprints(self, fingerprints: bool) -> Self {
+        Self {
+            fingerprints,
+            ..self
+        }
+    }
+
+    /// The same options under `hash`.
+    pub const fn with_hash(self, hash: HashRevision) -> Self {
+        Self { hash, ..self }
+    }
+
+    /// The `BMPA` flags these options write; zero for a `BMP9` blob.
+    fn flags(self) -> u8 {
+        let own = if self.hash == HashRevision::Own {
+            OWN_HASH
+        } else {
+            0
+        };
+        let sorted = if self.sorted_ids {
+            SORTED_IDS | if self.key_lookup { KEY_LOOKUP } else { 0 }
+        } else {
+            0
+        };
+        own | sorted
+    }
+
+    /// The options a header's flags and fingerprints stand for.
+    fn of_flags(flags: u8, fingerprints: bool) -> Self {
+        Self {
+            sorted_ids: flags & SORTED_IDS != 0,
+            key_lookup: flags & SORTED_IDS == 0 || flags & KEY_LOOKUP != 0,
+            fingerprints,
+            hash: if flags & OWN_HASH != 0 {
+                HashRevision::Own
+            } else {
+                HashRevision::Shared
+            },
+        }
+    }
+}
+
+/// What `id` does, picked once at load from the blob's flags and its arena: the hash it computes,
+/// whether the slot it lands on is the id or holds it, and whether a fingerprint gates the compare.
+/// All three in one byte, so that `id` picks its path with one jump: a test for each was two
+/// instructions a lookup more.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Lookup {
+    /// `BMP9`'s, as `SharedFp` is.
+    Shared,
+    Own,
+    SharedRanked,
+    OwnRanked,
+    SharedFp,
+    OwnFp,
+    SharedRankedFp,
+    OwnRankedFp,
+}
+
+impl Lookup {
+    fn of(flags: u8, fingerprints: bool) -> Self {
+        let own = flags & OWN_HASH != 0;
+        match (own, flags & SORTED_IDS != 0, fingerprints) {
+            (false, false, false) => Self::Shared,
+            (true, false, false) => Self::Own,
+            (false, true, false) => Self::SharedRanked,
+            (true, true, false) => Self::OwnRanked,
+            (false, false, true) => Self::SharedFp,
+            (true, false, true) => Self::OwnFp,
+            (false, true, true) => Self::SharedRankedFp,
+            (true, true, true) => Self::OwnRankedFp,
+        }
+    }
+
+    fn own(self) -> bool {
+        matches!(
+            self,
+            Self::Own | Self::OwnRanked | Self::OwnFp | Self::OwnRankedFp
+        )
+    }
+
+    fn ranked(self) -> bool {
+        matches!(
+            self,
+            Self::SharedRanked | Self::OwnRanked | Self::SharedRankedFp | Self::OwnRankedFp
+        )
+    }
+
+    /// Whether the blob is `BMP9`'s.
+    fn v9(self) -> bool {
+        matches!(self, Self::Shared | Self::SharedFp)
+    }
+
+    fn find(self) -> Find {
+        match self {
+            Self::Shared => PerfectHashIndex::find::<false, false, false>,
+            Self::Own => PerfectHashIndex::find::<true, false, false>,
+            Self::SharedRanked => PerfectHashIndex::find::<false, true, false>,
+            Self::OwnRanked => PerfectHashIndex::find::<true, true, false>,
+            Self::SharedFp => PerfectHashIndex::find::<false, false, true>,
+            Self::OwnFp => PerfectHashIndex::find::<true, false, true>,
+            Self::SharedRankedFp => PerfectHashIndex::find::<false, true, true>,
+            Self::OwnRankedFp => PerfectHashIndex::find::<true, true, true>,
+        }
+    }
+}
+
+/// [`PerfectHashIndex::id_bytes`] for one [`Lookup`].
+type Find = fn(&PerfectHashIndex, &[u8]) -> Option<u32>;
+
+/// The slot hash under the hash `OWN` names.
+#[inline(always)]
+fn slot_hash<const OWN: bool>(key: &[u8]) -> u64 {
+    if OWN {
+        own_hash_key_bytes(key)
+    } else {
+        hash_key_bytes(key)
+    }
+}
+
+/// The slot hash and the second hash, under the hash `OWN` names.
+#[inline(always)]
+fn hash_pair_of<const OWN: bool>(key: &[u8]) -> (u64, u64) {
+    if OWN {
+        own_hash_pair_bytes(key)
+    } else {
+        hash_pair_bytes(key)
+    }
+}
+
+/// [`hash_pair_of`] for a build, which picks the hash at run time.
+fn pair_under(hash: HashRevision, key: &[u8]) -> (u64, u64) {
+    match hash {
+        HashRevision::Shared => hash_pair_bytes(key),
+        HashRevision::Own => own_hash_pair_bytes(key),
+    }
+}
+
+/// [`slot_hash`] for a build, which picks the hash at run time.
+fn slot_hash_under(hash: HashRevision, key: &[u8]) -> u64 {
+    match hash {
+        HashRevision::Shared => hash_key_bytes(key),
+        HashRevision::Own => own_hash_key_bytes(key),
+    }
+}
 
 /// The largest slice of the arena that may be dirty at once during a streamed build.
 ///
@@ -97,7 +407,12 @@ struct ArenaLayout<'a> {
     tail: &'a [u8],
     tag: u8,
     data_start: usize,
+    /// The keys' bytes and the ranks in front of them.
     data_len: usize,
+    /// Bytes of the rank in front of each key; zero without sorted ids.
+    rank_w: usize,
+    /// What pass one hashed the keys with, for pass two to check them by.
+    hash: HashRevision,
     /// [`SPILL_WINDOW`] in every build; a handful of bytes in the tests, so the windowed fill is
     /// exercised by the same code path rather than by a `cfg(test)` copy of it.
     window: usize,
@@ -105,16 +420,23 @@ struct ArenaLayout<'a> {
 
 #[cfg(feature = "mmap")]
 impl ArenaLayout<'_> {
-    /// The byte range slot `slot` occupies in the file.
+    /// The byte range the key at slot `slot` occupies in the file.
     fn span(&self, slot: usize) -> std::ops::Range<usize> {
         let (lo, hi) = StringArena::span_at(self.prefix, self.tail, self.tag, slot);
-        self.data_start + lo as usize..self.data_start + hi as usize
+        let at = self.data_start + self.rank_w * (slot + 1);
+        at + lo as usize..at + hi as usize
+    }
+
+    /// [`span`](Self::span) with the rank in front of the key.
+    fn record(&self, slot: usize) -> std::ops::Range<usize> {
+        let span = self.span(slot);
+        span.start - self.rank_w..span.end
     }
 
     /// Which window slot `slot` is filled in. Clamped because a zero-length key at the very end of
     /// the arena starts exactly at `data_len`, one past the last window.
     fn window_of(&self, slot: usize, windows: usize) -> usize {
-        let off = StringArena::span_at(self.prefix, self.tail, self.tag, slot).0 as usize;
+        let off = self.record(slot).start - self.data_start;
         (off / self.window).min(windows - 1)
     }
 }
@@ -152,7 +474,7 @@ fn replay_span(
     key: &str,
     digest: &mut u64,
 ) -> Result<std::ops::Range<usize>, IndexError> {
-    let (hash, fingerprint) = hash_pair(key);
+    let (hash, fingerprint) = pair_under(layout.hash, key.as_bytes());
     if hash != expected_hash {
         return Err(IndexError::Build(REPLAY_MISMATCH));
     }
@@ -259,7 +581,7 @@ where
     // instead of a file per window.
     let mut region_len = vec![0usize; windows];
     for slot in 0..n {
-        region_len[layout.window_of(slot, windows)] += SLOT_TAG + layout.span(slot).len();
+        region_len[layout.window_of(slot, windows)] += SLOT_TAG + layout.record(slot).len();
     }
     let mut region_at = Vec::with_capacity(windows);
     let mut acc = 0usize;
@@ -282,6 +604,7 @@ where
         let w = layout.window_of(slot as usize, windows);
         let out = &mut buf[w];
         out.extend_from_slice(&slot.to_le_bytes());
+        out.extend_from_slice(&(i as u32).to_le_bytes()[..layout.rank_w]);
         out.extend_from_slice(key.as_bytes());
         if out.len() >= SPILL_BUF {
             spill.write_at(region_at[w] + cursor[w], out)?;
@@ -306,9 +629,9 @@ where
         let mut tag = [0u8; SLOT_TAG];
         while left > 0 {
             reader.read_exact(&mut tag)?;
-            let span = layout.span(u32::from_le_bytes(tag) as usize);
-            left -= SLOT_TAG + span.len();
-            reader.read_exact(&mut map[span])?;
+            let record = layout.record(u32::from_le_bytes(tag) as usize);
+            left -= SLOT_TAG + record.len();
+            reader.read_exact(&mut map[record])?;
         }
         let from = layout.data_start + w * layout.window;
         let len = layout.data_len.min((w + 1) * layout.window) - w * layout.window;
@@ -325,15 +648,26 @@ struct Frame {
     mph: std::ops::Range<usize>, // the MPH region; ignored when `n == 0`
     arena: StringArena,
     side: Vec<(u64, u32)>,
+    flags: u8, // zero for `BMP9`
+    inverse: Option<SharedBytes>,
 }
 
 /// An immutable minimal-perfect-hash dictionary: exact `string → dense id` with reverse lookup.
 pub struct PerfectHashIndex {
     mph: Option<Mphf>,  // over one hash per distinct hash value; None iff empty
-    arena: StringArena, // id → key (also verifies membership); ids [m, n) are the side keys
+    arena: StringArena, // slot → key (also verifies membership); slots [m, n) are the side keys
     n: usize,
-    // (hash, id) for every key whose hash collides with another key's, sorted; almost always empty.
+    // (hash, slot) for every key whose hash collides with another key's, sorted: by slot in a
+    // `BMP9` blob, by key in a `BMPA` one; almost always empty.
     side: Vec<(u64, u32)>,
+    lookup: Lookup,
+    // `find` for `lookup`. A call through it is one jump; a `match` on `lookup` inside `id` was
+    // four instructions more a lookup, and its eight paths in one body saved registers that each
+    // alone does not need.
+    find: Find,
+    // rank → slot, `rank_bits(n)` bits an entry, behind which `INVERSE_PAD` zeros: sorted ids
+    // with key lookup only.
+    inverse: Option<SharedBytes>,
 }
 
 impl PerfectHashIndex {
@@ -354,7 +688,7 @@ impl PerfectHashIndex {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        Self::build_with(items, false)
+        Self::build_with(items, PerfectHashOptions::new())
     }
 
     /// [`build`](Self::build), storing one more byte per key: a fingerprint from a second hash,
@@ -376,14 +710,33 @@ impl PerfectHashIndex {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        Self::build_with(items, true)
+        Self::build_with(items, PerfectHashOptions::new().with_fingerprints(true))
     }
 
-    fn build_with<I, S>(items: I, fingerprints: bool) -> Result<Self, IndexError>
+    /// [`build`](Self::build) as `options` say: ids in key order, the index's own hash, or
+    /// fingerprints. See [`PerfectHashOptions`].
+    ///
+    /// With sorted ids an `id` costs what it costs without them but for the read of the rank,
+    /// which is stored beside the key the lookup compares anyway; `key` takes one read more, of
+    /// the table from id to slot.
+    pub fn build_with_options<I, S>(
+        items: I,
+        options: PerfectHashOptions,
+    ) -> Result<Self, IndexError>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
+        Self::build_with(items, options)
+    }
+
+    fn build_with<I, S>(items: I, options: PerfectHashOptions) -> Result<Self, IndexError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let fingerprints = options.fingerprints;
+        let flags = options.flags();
         // Sorted and deduplicated in place, comparing through `AsRef` rather than collecting owned
         // `String`s: the keys are copied once more into the structure below, so an intermediate
         // copy of the whole corpus bought nothing.
@@ -402,18 +755,11 @@ impl PerfectHashIndex {
             ));
         }
         if n == 0 {
-            return Ok(Self {
-                mph: None,
-                // A valid arena of no keys, in the layout asked for.
-                arena: StringArena::build_exact(
-                    Vec::<&str>::new(),
-                    0,
-                    0,
-                    fingerprints.then_some(&[][..]),
-                ),
-                n: 0,
-                side: Vec::new(),
-            });
+            // A valid arena of no keys, in the layout asked for.
+            let fps = fingerprints.then_some(&[][..]);
+            let arena = StringArena::build_exact(Vec::<&str>::new(), 0, 0, fps);
+            let inverse = inverse_for(flags, &[]);
+            return Ok(Self::of_parts(None, arena, 0, Vec::new(), flags, inverse));
         }
         // The arena holds every key exactly once, so the sum of the key lengths *is* its data
         // length — free here, because this pass already has each key in hand, and it saves the
@@ -423,15 +769,15 @@ impl PerfectHashIndex {
         let hashes: Vec<u64> = keys
             .iter()
             .map(|k| {
-                let key = k.as_ref();
+                let key = k.as_ref().as_bytes();
                 data_len += key.len();
                 match &mut fps {
                     Some(fps) => {
-                        let (h, fp) = hash_pair(key);
+                        let (h, fp) = pair_under(options.hash, key);
                         fps.push(fp as u8);
                         h
                     }
-                    None => hash_key(key),
+                    None => slot_hash_under(options.hash, key),
                 }
             })
             .collect();
@@ -445,7 +791,7 @@ impl PerfectHashIndex {
         let mut sorted = hashes.clone();
         sorted.sort_unstable();
         if sorted.windows(2).any(|w| w[0] == w[1]) {
-            return Self::build_with_collisions(keys, hashes, fps, data_len);
+            return Self::build_with_collisions(keys, hashes, fps, data_len, flags);
         }
         // No collision: every key is its own representative, and `hashes` — still in key order —
         // maps each slot back to its key with no further indirection.
@@ -465,26 +811,57 @@ impl PerfectHashIndex {
         // Before the arena allocates: neither hash vector is needed alongside it.
         drop(sorted);
         drop(hashes);
-        let arena = StringArena::build_cheapest(&keys, &by_slot, data_len, fps_by_slot.as_deref());
-        Ok(Self {
-            mph: Some(mph),
+        let arena = StringArena::build_cheapest(
+            &keys,
+            &by_slot,
+            data_len,
+            fps_by_slot.as_deref(),
+            flags & SORTED_IDS != 0,
+        );
+        let inverse = inverse_for(flags, &by_slot);
+        Ok(Self::of_parts(
+            Some(mph),
             arena,
             n,
-            side: Vec::new(),
-        })
+            Vec::new(),
+            flags,
+            inverse,
+        ))
     }
 
-    /// The build path for a key set in which at least two distinct keys share a [`hash_key`]
-    /// value. One representative per distinct hash value builds the MPH; the colliding leftovers
-    /// get tail ids `[m, n)` and are found through the side table instead. Split out of
-    /// [`build`](Self::build) because it costs memory — the `(hash, index)` partition — that the
-    /// overwhelmingly common case must not pay.
+    /// The index over its parts, `id`'s path picked from `flags` and the arena's fingerprints.
+    fn of_parts(
+        mph: Option<Mphf>,
+        arena: StringArena,
+        n: usize,
+        side: Vec<(u64, u32)>,
+        flags: u8,
+        inverse: Option<SharedBytes>,
+    ) -> Self {
+        let lookup = Lookup::of(flags, arena.has_fingerprints());
+        Self {
+            mph,
+            arena,
+            n,
+            side,
+            lookup,
+            find: lookup.find(),
+            inverse,
+        }
+    }
+
+    /// The build path for a key set in which at least two distinct keys share a slot hash. One
+    /// representative per distinct hash value builds the MPH — the least of its keys — and the
+    /// colliding leftovers get tail slots `[m, n)` in key order and are found through the side
+    /// table instead. Split out of [`build`](Self::build) because it costs memory — the
+    /// `(hash, index)` partition — that the overwhelmingly common case must not pay.
     #[cold]
     fn build_with_collisions<S: AsRef<str>>(
         keys: Vec<S>,
         hashes: Vec<u64>,
         fps: Option<Vec<u8>>,
         data_len: usize,
+        flags: u8,
     ) -> Result<Self, IndexError> {
         let n = keys.len();
         let (mph_hashes, extras) = crate::hash::split_collisions(&hashes);
@@ -524,19 +901,23 @@ impl PerfectHashIndex {
             .chain(extras.iter().map(|&(_, i)| i))
             .collect();
         drop(by_slot);
-        let arena = StringArena::build_cheapest(&keys, &order, data_len, fps_by_slot.as_deref());
+        let arena = StringArena::build_cheapest(
+            &keys,
+            &order,
+            data_len,
+            fps_by_slot.as_deref(),
+            flags & SORTED_IDS != 0,
+        );
         let mut side: Vec<(u64, u32)> = extras
             .iter()
             .enumerate()
             .map(|(j, &(h, _))| (h, (m + j) as u32))
             .collect();
-        side.sort_unstable(); // by hash, for the binary search in `side_lookup`
-        Ok(Self {
-            mph: Some(mph),
-            arena,
-            n,
-            side,
-        })
+        // By hash, for the binary search in `side_lookup`; within a hash the slots follow the
+        // keys, so this is the order `run_lookup` bisects as well.
+        side.sort_unstable();
+        let inverse = inverse_for(flags, &order);
+        Ok(Self::of_parts(Some(mph), arena, n, side, flags, inverse))
     }
 
     /// Ids of keys whose 64-bit hash collides with another key's live here, off the hot path: the
@@ -544,12 +925,49 @@ impl PerfectHashIndex {
     /// when the table is non-empty — i.e. for indexes that actually contain a collision).
     #[cold]
     fn side_lookup(&self, h: u64, key: &[u8]) -> Option<u32> {
+        if !self.lookup.v9() {
+            return self.run_lookup(h, key);
+        }
         let start = self.side.partition_point(|e| e.0 < h);
         self.side[start..]
             .iter()
             .take_while(|e| e.0 == h)
             .find(|e| self.arena.holds(e.1 as usize, key))
             .map(|e| e.1)
+    }
+
+    /// [`side_lookup`](Self::side_lookup) of a `BMPA` blob, whose keys sharing a hash are a run
+    /// sorted by key: bisection, so at most `⌊log₂ r⌋ + 1` compares for the `r` keys of the run
+    /// beside the slot's. The own hash needs it — keys of 97 bytes and more can be made to share
+    /// it at will — and a run of `r` would otherwise cost `r` compares a miss.
+    fn run_lookup(&self, h: u64, key: &[u8]) -> Option<u32> {
+        let start = self.side.partition_point(|e| e.0 < h);
+        let run = &self.side[start..];
+        let run = &run[..run.partition_point(|e| e.0 == h)];
+        let (mut lo, mut hi) = (0, run.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let slot = run[mid].1 as usize;
+            #[cfg(test)]
+            RUN_COMPARES.with(|c| c.set(c.get() + 1));
+            match self.arena.bytes_of(slot)?.cmp(key) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return self.id_of_slot(slot),
+            }
+        }
+        None
+    }
+
+    /// The id of the key at `slot`: the slot itself, or under sorted ids the rank stored beside
+    /// the key.
+    #[inline(always)]
+    fn id_of_slot(&self, slot: usize) -> Option<u32> {
+        if self.lookup.ranked() {
+            self.arena.rank_at(slot)
+        } else {
+            Some(slot as u32)
+        }
     }
 
     /// Slot for a key hash; `None` only for an empty index. The MPH's remap covers every slot it
@@ -576,6 +994,19 @@ impl PerfectHashIndex {
         self.arena.has_fingerprints()
     }
 
+    /// The options the index was built with, as its blob records them: what
+    /// [`build_with_options`](Self::build_with_options) takes to build another like it.
+    pub fn options(&self) -> PerfectHashOptions {
+        let own = if self.lookup.own() { OWN_HASH } else { 0 };
+        let sorted = if self.lookup.ranked() { SORTED_IDS } else { 0 };
+        let key_lookup = if self.inverse.is_some() {
+            KEY_LOOKUP
+        } else {
+            0
+        };
+        PerfectHashOptions::of_flags(own | sorted | key_lookup, self.has_fingerprints())
+    }
+
     /// Dense id of `key`, or `None` if absent (membership is verified against the stored key).
     #[inline]
     pub fn id(&self, key: &str) -> Option<u32> {
@@ -585,34 +1016,47 @@ impl PerfectHashIndex {
     /// [`id`](Self::id) over the key's bytes.
     #[inline(always)]
     pub(crate) fn id_bytes(&self, key: &[u8]) -> Option<u32> {
-        if self.arena.has_fingerprints() {
-            return self.id_fingerprinted(key);
-        }
-        let slot = self.slot_for(hash_key_bytes(key))?;
-        if self.arena.holds(slot, key) {
-            return Some(slot as u32);
-        }
-        self.absent_or_collided(key)
+        (self.find)(self, key)
     }
 
+    /// [`id_bytes`](Self::id_bytes) under the hash `OWN` names, with ids the slots or, when
+    /// `RANKED`, the ranks beside the keys, and the compare gated by a fingerprint when `FP`.
     #[inline(always)]
-    fn id_fingerprinted(&self, key: &[u8]) -> Option<u32> {
-        let (h, fp) = hash_pair_bytes(key);
+    fn find<const OWN: bool, const RANKED: bool, const FP: bool>(&self, key: &[u8]) -> Option<u32> {
+        let (h, fp) = if FP {
+            let (h, fp) = hash_pair_of::<OWN>(key);
+            (h, fp as u8)
+        } else {
+            (slot_hash::<OWN>(key), 0)
+        };
         let slot = self.slot_for(h)?;
-        if self.arena.holds_matching(slot, key, fp as u8) {
+        if RANKED {
+            let rank = if FP {
+                self.arena.rank_if_holds_matching(slot, key, fp)
+            } else {
+                self.arena.rank_if_holds(slot, key)
+            };
+            if rank.is_some() {
+                return rank;
+            }
+        } else if if FP {
+            self.arena.holds_matching(slot, key, fp)
+        } else {
+            self.arena.holds(slot, key)
+        } {
             return Some(slot as u32);
         }
-        self.absent_or_collided(key)
+        self.absent_or_collided::<OWN>(key)
     }
 
     /// Only after the compare, so that a hit does not ask and the hash need not stay live for a
     /// probe that next to no index can make.
     #[inline(always)]
-    fn absent_or_collided(&self, key: &[u8]) -> Option<u32> {
+    fn absent_or_collided<const OWN: bool>(&self, key: &[u8]) -> Option<u32> {
         if self.side.is_empty() {
             return None;
         }
-        self.side_lookup(hash_key_bytes(key), key)
+        self.side_lookup(slot_hash::<OWN>(key), key)
     }
 
     /// Batched [`id`](Self::id): one call for many keys, aligned with the input (`None` where
@@ -647,6 +1091,7 @@ impl PerfectHashIndex {
         // next key to look at — and the compare pass below does the same for its own second touch.
         const AHEAD: usize = 16;
         let fingerprints = self.arena.has_fingerprints();
+        let own = self.lookup.own();
         let mut hashes: Vec<u64> = Vec::with_capacity(n);
         let mut fps: Vec<u8> = Vec::with_capacity(if fingerprints { n } else { 0 });
         for i in 0..n {
@@ -654,11 +1099,17 @@ impl PerfectHashIndex {
                 crate::blob::prefetch_key(key(i + AHEAD));
             }
             if fingerprints {
-                let (h, fp) = hash_pair_bytes(key(i));
+                let (h, fp) = if own {
+                    hash_pair_of::<true>(key(i))
+                } else {
+                    hash_pair_of::<false>(key(i))
+                };
                 hashes.push(h);
                 fps.push(fp as u8);
+            } else if own {
+                hashes.push(slot_hash::<true>(key(i)));
             } else {
-                hashes.push(hash_key_bytes(key(i)));
+                hashes.push(slot_hash::<false>(key(i)));
             }
         }
         // Every slot is a real arena row — the MPH's remap covers its whole slot range — so the
@@ -677,9 +1128,9 @@ impl PerfectHashIndex {
                 if i + AHEAD / 2 < n {
                     crate::blob::prefetch_key(key(i + AHEAD / 2));
                 }
-                let hit = span.and_then(|sp| {
-                    (self.arena.bytes_at(sp) == Some(key(i))).then_some(slot as u32)
-                });
+                let hit = span
+                    .filter(|&sp| self.arena.bytes_at(sp) == Some(key(i)))
+                    .and_then(|_| self.id_of_slot(slot as usize));
                 if hit.is_none() && !self.side.is_empty() {
                     return self.side_lookup(hashes[i], key(i));
                 }
@@ -699,15 +1150,41 @@ impl PerfectHashIndex {
     /// members is kept even there); every other index skips that with one predictable branch.
     ///
     /// [`id`]: PerfectHashIndex::id
+    ///
+    /// Under sorted ids the id is the rank stored beside the slot's key, read without the compare.
     #[inline]
     pub fn id_unchecked(&self, key: &str) -> u32 {
-        let h = hash_key(key);
+        let key = key.as_bytes();
+        match self.lookup {
+            Lookup::Shared | Lookup::SharedFp => self.unchecked::<false>(key),
+            Lookup::Own | Lookup::OwnFp => self.unchecked::<true>(key),
+            Lookup::SharedRanked | Lookup::SharedRankedFp => self.rank_unchecked::<false>(key),
+            Lookup::OwnRanked | Lookup::OwnRankedFp => self.rank_unchecked::<true>(key),
+        }
+    }
+
+    #[inline(always)]
+    fn unchecked<const OWN: bool>(&self, key: &[u8]) -> u32 {
+        let h = slot_hash::<OWN>(key);
         if !self.side.is_empty() {
-            if let Some(id) = self.side_lookup(h, key.as_bytes()) {
+            if let Some(id) = self.side_lookup(h, key) {
                 return id;
             }
         }
         self.slot_for(h).unwrap_or(0) as u32
+    }
+
+    #[inline(always)]
+    fn rank_unchecked<const OWN: bool>(&self, key: &[u8]) -> u32 {
+        let h = slot_hash::<OWN>(key);
+        if !self.side.is_empty() {
+            if let Some(id) = self.side_lookup(h, key) {
+                return id;
+            }
+        }
+        self.slot_for(h)
+            .and_then(|slot| self.arena.rank_at(slot))
+            .unwrap_or(0)
     }
 
     /// Whether `key` is present.
@@ -715,8 +1192,15 @@ impl PerfectHashIndex {
         self.id(key).is_some()
     }
 
-    /// Key for `id`, or `None` if out of range.
+    /// Key for `id`, or `None` if out of range — and under sorted ids built without
+    /// [`key_lookup`](PerfectHashOptions::key_lookup), for every id.
     pub fn key(&self, id: u32) -> Option<&str> {
+        if self.lookup.ranked() {
+            let table = self.inverse.as_ref()?;
+            return self
+                .arena
+                .get(slot_of_rank(table.as_ref(), self.n, id as usize)?);
+        }
         self.arena.get(id as usize)
     }
 
@@ -736,9 +1220,22 @@ impl PerfectHashIndex {
         let mut payload = crate::blob::BlockHasher::new();
         payload.update(&mph_buf);
         payload.update(self.arena.as_bytes());
+        payload.update(self.inverse_bytes());
         payload.update(&side_buf);
-        let header = header_bytes(self.n, mph_buf.len(), self.side.len(), payload.finish());
+        let flags = self.options().flags();
+        let header = header_bytes(
+            flags,
+            self.n,
+            mph_buf.len(),
+            self.side.len(),
+            payload.finish(),
+        );
         Ok((header, mph_buf, side_buf))
+    }
+
+    /// The rank → slot table as the blob holds it; empty when there is none.
+    fn inverse_bytes(&self) -> &[u8] {
+        self.inverse.as_ref().map_or(&[], |t| t.as_ref())
     }
 
     /// Serialise to a self-describing blob: `[magic "BMP5"][n u64][mph_len u64][side_len u32]
@@ -749,11 +1246,11 @@ impl PerfectHashIndex {
     /// lengths, which is what makes [`from_bytes`](Self::from_bytes) a safe fn.
     pub fn to_bytes(&self) -> Result<Vec<u8>, IndexError> {
         let (header, mph_buf, side_buf) = self.serialised_parts()?;
-        let arena = self.arena.as_bytes();
-        let mut out = Vec::with_capacity(HEADER_V5 + mph_buf.len() + arena.len() + side_buf.len());
+        let mut out = Vec::with_capacity(self.serialized_len()?);
         out.extend_from_slice(&header);
         out.extend_from_slice(&mph_buf);
-        out.extend_from_slice(arena);
+        out.extend_from_slice(self.arena.as_bytes());
+        out.extend_from_slice(self.inverse_bytes());
         out.extend_from_slice(&side_buf);
         Ok(out)
     }
@@ -765,7 +1262,16 @@ impl PerfectHashIndex {
             Some(mph) => mph.byte_len(),
             None => 0,
         };
-        Ok(HEADER_V5 + mph + self.arena.as_bytes().len() + self.side.len() * SIDE_ENTRY)
+        let header = if self.lookup.v9() {
+            HEADER_V5
+        } else {
+            HEADER_VA
+        };
+        Ok(header
+            + mph
+            + self.arena.as_bytes().len()
+            + self.inverse_bytes().len()
+            + self.side.len() * SIDE_ENTRY)
     }
 
     /// The key arena's bytes in the blob, in whichever layout the build chose: what the estimator
@@ -799,18 +1305,57 @@ impl PerfectHashIndex {
             return false;
         };
         // `holds` reads without the checks the load has proved: a crafted arena must prove them
-        // too. It says what the checked read says, whatever that is.
+        // too. It says what the checked read says, whatever that is; under sorted ids, with the
+        // rank the checked read finds.
         let arena = &frame.arena;
         for i in [0, frame.n / 2, frame.n.saturating_sub(1), frame.n] {
             let stored = arena.span(i).and_then(|span| arena.bytes_at(span));
             let key = stored.unwrap_or(b"");
-            assert_eq!(arena.holds(i, key), stored.is_some());
             let matching = arena
                 .span_matching(i, 0)
                 .and_then(|span| arena.bytes_at(span));
-            assert_eq!(arena.holds_matching(i, key, 0), matching == Some(key));
+            if frame.flags & SORTED_IDS != 0 {
+                let rank = arena.rank_at(i);
+                assert_eq!(arena.rank_if_holds(i, key), stored.and(rank));
+                let fp_rank = rank.filter(|_| matching == Some(key));
+                assert_eq!(arena.rank_if_holds_matching(i, key, 0), fp_rank);
+                assert!(rank.is_none_or(|r| (r as usize) < frame.n));
+            } else {
+                assert_eq!(arena.holds(i, key), stored.is_some());
+                assert_eq!(arena.holds_matching(i, key, 0), matching == Some(key));
+            }
         }
         true
+    }
+
+    /// Load `bytes` both ways and query what loaded; `true` if the checked way did. Exists for the
+    /// libFuzzer target in `fuzz/`; see the `lexindex::fuzzing` module. Probes are spelled from the
+    /// blob's own keys as well, so a query reaches the compare, the rank and a run.
+    #[cfg(feature = "fuzzing")]
+    pub(crate) fn fuzz_load_and_query(bytes: &[u8]) -> bool {
+        let checked = Self::from_bytes(bytes).ok();
+        let framed = Self::from_shared(SharedBytes::copy_of(bytes), false).ok();
+        assert!(
+            checked.is_none() || framed.is_some(),
+            "the framing is the checked path's"
+        );
+        for idx in checked.iter().chain(&framed) {
+            let n = idx.len();
+            let mut probes = vec!["", "a", "zzzz", "\u{0}", "\u{10ffff}"];
+            for slot in [0, n / 2, n.saturating_sub(1)] {
+                probes.extend(idx.arena.get(slot));
+            }
+            let ids: Vec<Option<u32>> = probes.iter().map(|p| idx.id(p)).collect();
+            for (probe, id) in probes.iter().zip(&ids) {
+                assert!(id.is_none_or(|id| (id as usize) < n), "id({probe:?})");
+                assert!((idx.id_unchecked(probe) as usize) < n.max(1));
+            }
+            assert_eq!(idx.ids_of(&probes), ids);
+            for id in [0, n as u32 / 2, n as u32] {
+                let _ = idx.key(id);
+            }
+        }
+        checked.is_some()
     }
 
     fn parse_frame(blob: &SharedBytes, verify: bool) -> Result<Frame, IndexError> {
@@ -828,24 +1373,49 @@ impl PerfectHashIndex {
         if magic == MAGIC_V8 {
             return Err(IndexError::Format(crate::blob::REFUSED_BMP8));
         }
-        if magic != MAGIC_V9 || bytes.len() < HEADER_V5 {
+        let (header, checked) = if magic == MAGIC_V9 {
+            (HEADER_V5, CHECKED_V5)
+        } else if magic == MAGIC_VA {
+            (HEADER_VA, CHECKED_VA)
+        } else {
+            return Err(IndexError::Format("bad magic or truncated header"));
+        };
+        if bytes.len() < header {
             return Err(IndexError::Format("bad magic or truncated header"));
         }
-        let check = u32::from_le_bytes(bytes[CHECKED_V5..HEADER_V5].try_into().unwrap());
-        if check != crate::blob::hash_bytes(&bytes[..CHECKED_V5]) as u32 {
+        let check = u32::from_le_bytes(bytes[checked..header].try_into().unwrap());
+        if check != crate::blob::hash_bytes(&bytes[..checked]) as u32 {
             return Err(IndexError::Format("header checksum mismatch"));
         }
         let side_len = u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as usize;
+        let flags = if header == HEADER_VA { bytes[24] } else { 0 };
+        if header == HEADER_VA {
+            if flags & !(OWN_HASH | SORTED_IDS | KEY_LOOKUP) != 0 || bytes[26..28] != [0, 0] {
+                return Err(IndexError::Format(
+                    "perfect-hash: header names options this version does not know",
+                ));
+            }
+            if flags & (OWN_HASH | SORTED_IDS) == 0 {
+                return Err(IndexError::Format(
+                    "perfect-hash: a BMPA header names neither the own hash nor sorted ids",
+                ));
+            }
+            if flags & (SORTED_IDS | KEY_LOOKUP) == KEY_LOOKUP {
+                return Err(IndexError::Format(
+                    "perfect-hash: header names key lookup without sorted ids",
+                ));
+            }
+        }
         // Owned loads verify the whole payload — one streaming pass over everything after the
         // header — so a flipped byte in the MPH region, the arena or the side table is rejected
         // here rather than surfacing as a wrong answer later.
         if verify {
-            let stored = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
-            if stored != crate::blob::hash_block(&bytes[HEADER_V5..]) {
+            let stored = u64::from_le_bytes(bytes[checked - 8..checked].try_into().unwrap());
+            if stored != crate::blob::hash_block(&bytes[header..]) {
                 return Err(IndexError::Format("payload checksum mismatch"));
             }
         }
-        let (header, len_at) = (HEADER_V5, 12);
+        let len_at = 12;
         let n64 = u64::from_le_bytes(bytes[4..12].try_into().unwrap());
         if n64 > u32::MAX as u64 {
             return Err(IndexError::Format(
@@ -853,6 +1423,12 @@ impl PerfectHashIndex {
             ));
         }
         let n = n64 as usize;
+        let ranked = flags & SORTED_IDS != 0;
+        if header == HEADER_VA && usize::from(bytes[25]) != if ranked { rank_bytes(n) } else { 0 } {
+            return Err(IndexError::Format(
+                "perfect-hash: rank width is not the one the key count needs",
+            ));
+        }
         if side_len > n || (side_len == n && n > 0) {
             return Err(IndexError::Format("side table length out of range"));
         }
@@ -871,9 +1447,15 @@ impl PerfectHashIndex {
             .len()
             .checked_sub(side_bytes)
             .ok_or(IndexError::Format("side table length out of range"))?;
+        let inverse_start = if flags & KEY_LOOKUP != 0 {
+            inverse_len(n).and_then(|len| side_start.checked_sub(len))
+        } else {
+            Some(side_start)
+        }
+        .ok_or(IndexError::Format("perfect-hash: rank table out of range"))?;
         let mph_end = header
             .checked_add(mph_len)
-            .filter(|&e| e <= side_start)
+            .filter(|&e| e <= inverse_start)
             .ok_or(IndexError::Format("mph length out of range"))?;
         let mut side: Vec<(u64, u32)> = bytes[side_start..]
             .chunks_exact(SIDE_ENTRY)
@@ -896,17 +1478,32 @@ impl PerfectHashIndex {
             ));
         }
         let arena = StringArena::from_shared(
-            blob.subslice(mph_end, side_start)
+            blob.subslice(mph_end, inverse_start)
                 .ok_or(IndexError::Format("arena range out of range"))?,
+            ranked,
         )?;
         if arena.len() != n {
             return Err(IndexError::Format("mph / arena length mismatch"));
         }
+        if flags != 0 {
+            // What `run_lookup` bisects. The keys are not checked distinct: a blob that repeats one
+            // answers one of its ids, which is all a crafted blob can be held to.
+            side.sort_by(|a, b| {
+                (a.0, arena.bytes_of(a.1 as usize)).cmp(&(b.0, arena.bytes_of(b.1 as usize)))
+            });
+        }
+        let inverse = if flags & KEY_LOOKUP != 0 {
+            blob.subslice(inverse_start, side_start)
+        } else {
+            None
+        };
         Ok(Frame {
             n,
             mph: header..mph_end,
             arena,
             side,
+            flags,
+            inverse,
         })
     }
 
@@ -920,6 +1517,8 @@ impl PerfectHashIndex {
             mph,
             arena,
             side,
+            flags,
+            inverse,
         } = Self::parse_frame(&blob, verify)?;
         let m = n - side.len();
         let mph = if n == 0 {
@@ -931,12 +1530,7 @@ impl PerfectHashIndex {
             }
             Some(mph)
         };
-        Ok(Self {
-            mph,
-            arena,
-            n,
-            side,
-        })
+        Ok(Self::of_parts(mph, arena, n, side, flags, inverse))
     }
 
     /// Write the dictionary to `path` — the same bytes as [`to_bytes`](Self::to_bytes), streamed
@@ -953,6 +1547,7 @@ impl PerfectHashIndex {
         w.write_all(&header)?;
         w.write_all(&mph_buf)?;
         w.write_all(self.arena.as_bytes())?;
+        w.write_all(self.inverse_bytes())?;
         w.write_all(&side_buf)?;
         Ok(())
     }
@@ -1020,7 +1615,7 @@ impl PerfectHashIndex {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        Self::build_to_file_checked(path, source, || Ok(()), false)
+        Self::build_to_file_checked(path, source, || Ok(()), PerfectHashOptions::new())
     }
 
     /// [`build_to_file`](Self::build_to_file) with the fingerprints of
@@ -1037,7 +1632,49 @@ impl PerfectHashIndex {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        Self::build_to_file_checked(path, source, || Ok(()), true)
+        let options = PerfectHashOptions::new().with_fingerprints(true);
+        Self::build_to_file_checked(path, source, || Ok(()), options)
+    }
+
+    /// [`build_to_file`](Self::build_to_file) as `options` say — the file
+    /// [`build_with_options`](Self::build_with_options) and [`save`](Self::save) would have
+    /// written, without holding the keys.
+    ///
+    /// With [`sorted_ids`](PerfectHashOptions::sorted_ids) the source must give its keys in
+    /// strictly increasing byte order, and a key's id is its place in it: ranking keys this
+    /// build never holds would take a sort on disk. A source out of order is refused with
+    /// [`IndexError::Build`] after the first pass, before anything is written.
+    ///
+    /// ```
+    /// # #[cfg(feature = "mmap")] {
+    /// use lexindex::{HashRevision, PerfectHashIndex, PerfectHashOptions};
+    ///
+    /// let path = std::env::temp_dir().join(format!("fruit-{}.bmp", std::process::id()));
+    /// let options = PerfectHashOptions::new()
+    ///     .with_sorted_ids(true)
+    ///     .with_hash(HashRevision::Own);
+    /// let keys = ["apple", "fig", "pear"];
+    /// PerfectHashIndex::build_to_file_with_options(&path, || keys, options)?;
+    /// let idx = PerfectHashIndex::load(&path)?;
+    /// assert_eq!(idx.id("fig"), Some(1));
+    /// assert_eq!(idx.key(2), Some("pear"));
+    /// # std::fs::remove_file(&path)?;
+    /// # }
+    /// # Ok::<(), lexindex::IndexError>(())
+    /// ```
+    #[cfg(feature = "mmap")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "mmap")))]
+    pub fn build_to_file_with_options<F, I, S>(
+        path: impl AsRef<std::path::Path>,
+        source: F,
+        options: PerfectHashOptions,
+    ) -> Result<usize, IndexError>
+    where
+        F: FnMut() -> I,
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        Self::build_to_file_checked(path, source, || Ok(()), options)
     }
 
     /// [`build_to_file`](Self::build_to_file) with a last word from the caller, asked after each
@@ -1055,7 +1692,7 @@ impl PerfectHashIndex {
         path: impl AsRef<std::path::Path>,
         source: F,
         check: C,
-        fingerprints: bool,
+        options: PerfectHashOptions,
     ) -> Result<usize, IndexError>
     where
         F: FnMut() -> I,
@@ -1063,7 +1700,7 @@ impl PerfectHashIndex {
         S: AsRef<str>,
         C: FnMut() -> Result<(), IndexError>,
     {
-        Self::build_to_file_windowed(path, source, check, SPILL_WINDOW, fingerprints)
+        Self::build_to_file_windowed(path, source, check, SPILL_WINDOW, options)
     }
 
     /// [`build_to_file_checked`](Self::build_to_file_checked) with the arena window size exposed.
@@ -1077,7 +1714,7 @@ impl PerfectHashIndex {
         mut source: F,
         mut check: C,
         window: usize,
-        fingerprints: bool,
+        options: PerfectHashOptions,
     ) -> Result<usize, IndexError>
     where
         F: FnMut() -> I,
@@ -1085,16 +1722,25 @@ impl PerfectHashIndex {
         S: AsRef<str>,
         C: FnMut() -> Result<(), IndexError>,
     {
+        let flags = options.flags();
         let mut hashes: Vec<u64> = Vec::new();
         let mut lens: Vec<u32> = Vec::new();
-        let mut fps: Option<Vec<u8>> = fingerprints.then(Vec::new);
+        let mut fps: Option<Vec<u8>> = options.fingerprints.then(Vec::new);
         let mut digest = 0u64;
+        let mut unsorted = false;
+        let mut last: Option<Vec<u8>> = None;
         for item in source() {
             let key = item.as_ref();
             lens.push(u32::try_from(key.len()).map_err(|_| {
                 IndexError::Build("perfect-hash: a key is longer than u32::MAX bytes")
             })?);
-            let (hash, fingerprint) = hash_pair(key);
+            if options.sorted_ids {
+                let last = last.get_or_insert_with(Vec::new);
+                unsorted |= !hashes.is_empty() && last.as_slice() >= key.as_bytes();
+                last.clear();
+                last.extend_from_slice(key.as_bytes());
+            }
+            let (hash, fingerprint) = pair_under(options.hash, key.as_bytes());
             hashes.push(hash);
             if let Some(fps) = &mut fps {
                 fps.push(fingerprint as u8);
@@ -1102,6 +1748,12 @@ impl PerfectHashIndex {
             digest = fold_digest(digest, fingerprint);
         }
         check()?;
+        if unsorted {
+            return Err(IndexError::Build(
+                "perfect-hash: sorted ids from a file build need the source in strictly \
+                 increasing byte order",
+            ));
+        }
         let n = hashes.len();
         if n > u32::MAX as usize {
             return Err(IndexError::Build(
@@ -1109,7 +1761,7 @@ impl PerfectHashIndex {
             ));
         }
         if n == 0 {
-            return Self::build_with(Vec::<&str>::new(), fingerprints)?
+            return Self::build_with(Vec::<&str>::new(), options)?
                 .save(path)
                 .map(|()| 0);
         }
@@ -1176,10 +1828,13 @@ impl PerfectHashIndex {
         }
         drop(lens);
         drop(fps);
-        let (arena_prefix, data_len, tag, arena_tail) =
+        let (arena_prefix, keys_len, tag, arena_tail) =
             StringArena::prefix_for_lengths(&len_by_slot, fp_by_slot.as_deref());
         drop(len_by_slot);
         drop(fp_by_slot);
+        // Under sorted ids each key is behind its rank, and the source's order is the rank.
+        let rank_w = if options.sorted_ids { rank_bytes(n) } else { 0 };
+        let data_len = keys_len + rank_w * n;
 
         let mut side: Vec<(u64, u32)> = extras
             .iter()
@@ -1187,28 +1842,37 @@ impl PerfectHashIndex {
             .map(|(j, &(h, _))| (h, (m + j) as u32))
             .collect();
         side.sort_unstable();
-        let mut side_buf = Vec::with_capacity(side.len() * SIDE_ENTRY);
-        for &(h, id) in &side {
-            side_buf.extend_from_slice(&h.to_le_bytes());
-            side_buf.extend_from_slice(&id.to_le_bytes());
-        }
         let mph_buf = mph.to_bytes();
         drop(mph);
 
-        let arena_start = HEADER_V5 + mph_buf.len();
+        let header_len = if flags == 0 { HEADER_V5 } else { HEADER_VA };
+        let arena_start = header_len + mph_buf.len();
         let data_start = arena_start + arena_prefix.len();
         let arena_end = data_start + data_len + arena_tail.len();
-        let total = arena_end + side_buf.len();
+        let inverse_end = if flags & KEY_LOOKUP != 0 {
+            arena_end + inverse_len(n).expect("a table of u32 slots fits in memory")
+        } else {
+            arena_end
+        };
+        let total = inverse_end + side.len() * SIDE_ENTRY;
         crate::blob::write_atomically_with(path.as_ref(), |w| {
             let file: &mut std::fs::File = w.get_mut();
             file.set_len(total as u64)?;
             // SAFETY: the file was created exclusively by `write_atomically_with` under a name no
             // other process knows yet, and nothing else touches it until the rename below.
             let mut map = unsafe { memmap2::MmapMut::map_mut(&*file)? };
-            map[HEADER_V5..arena_start].copy_from_slice(&mph_buf);
+            map[header_len..arena_start].copy_from_slice(&mph_buf);
             map[arena_start..data_start].copy_from_slice(&arena_prefix);
             map[data_start + data_len..arena_end].copy_from_slice(&arena_tail);
-            map[arena_end..].copy_from_slice(&side_buf);
+            if flags & KEY_LOOKUP != 0 {
+                // In rank order, so the table is written front to back.
+                let slots = slot_of.iter().enumerate();
+                fill_inverse(
+                    &mut map[arena_end..inverse_end],
+                    n,
+                    slots.map(|(rank, &slot)| (slot as usize, rank as u32)),
+                );
+            }
 
             let layout = ArenaLayout {
                 prefix: &arena_prefix,
@@ -1216,6 +1880,8 @@ impl PerfectHashIndex {
                 tag,
                 data_start,
                 data_len,
+                rank_w,
+                hash: options.hash,
                 window,
             };
             // An arena that fits in one window is already confined, so it is filled straight
@@ -1231,6 +1897,8 @@ impl PerfectHashIndex {
                         return Err(IndexError::Build(REPLAY_MISMATCH));
                     }
                     let span = replay_span(&layout, hashes[i], slot_of[i], key, &mut replayed)?;
+                    map[span.start - rank_w..span.start]
+                        .copy_from_slice(&(i as u32).to_le_bytes()[..rank_w]);
                     map[span].copy_from_slice(key.as_bytes());
                     i += 1;
                 }
@@ -1262,13 +1930,25 @@ impl PerfectHashIndex {
                     ));
                 }
             }
+            if flags != 0 {
+                // A run of keys sharing a hash, in key order, is what `run_lookup` bisects; the
+                // tail slots follow the source's order, which need not be the keys'.
+                side.sort_by(|a, b| {
+                    let key = |slot: u32| &map[layout.span(slot as usize)];
+                    (a.0, key(a.1)).cmp(&(b.0, key(b.1)))
+                });
+            }
+            for (e, &(h, id)) in map[inverse_end..].chunks_exact_mut(SIDE_ENTRY).zip(&side) {
+                e[..8].copy_from_slice(&h.to_le_bytes());
+                e[8..].copy_from_slice(&id.to_le_bytes());
+            }
 
             check()?;
 
             let mut payload = crate::blob::BlockHasher::new();
-            payload.update(&map[HEADER_V5..]);
-            let header = header_bytes(n, mph_buf.len(), side.len(), payload.finish());
-            map[..HEADER_V5].copy_from_slice(&header);
+            payload.update(&map[header_len..]);
+            let header = header_bytes(flags, n, mph_buf.len(), side.len(), payload.finish());
+            map[..header_len].copy_from_slice(&header);
             map.flush()?;
             Ok(())
         })?;
@@ -1331,20 +2011,34 @@ fn split_tag(idx: &PerfectHashIndex) -> u8 {
 /// wrote before it could.
 #[cfg(test)]
 fn blocked_blob(mut idx: PerfectHashIndex) -> Vec<u8> {
-    let keys: Vec<String> = (0..idx.n as u32)
-        .map(|id| idx.key(id).unwrap().to_owned())
+    let keys: Vec<String> = (0..idx.n)
+        .map(|slot| idx.arena.get(slot).unwrap().to_owned())
         .collect();
     let data_len = keys.iter().map(String::len).sum();
-    let fps: Option<Vec<u8>> = idx
-        .has_fingerprints()
-        .then(|| keys.iter().map(|k| hash_pair(k).1 as u8).collect());
-    idx.arena = StringArena::build_exact(&keys, keys.len(), data_len, fps.as_deref());
+    let hash = idx.options().hash;
+    let fps: Option<Vec<u8>> = idx.has_fingerprints().then(|| {
+        keys.iter()
+            .map(|k| pair_under(hash, k.as_bytes()).1 as u8)
+            .collect()
+    });
+    idx.arena = if idx.lookup.ranked() {
+        let ranks: Vec<u32> = (0..idx.n).map(|s| idx.arena.rank_at(s).unwrap()).collect();
+        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+        StringArena::build_exact_ranked(&keys, fps.as_deref(), &ranks)
+    } else {
+        StringArena::build_exact(&keys, keys.len(), data_len, fps.as_deref())
+    };
     idx.to_bytes().unwrap()
 }
 
 #[cfg(all(test, feature = "mmap"))]
 mod stream_build_tests {
     use super::*;
+    use crate::hash::hash_key;
+
+    fn fp(fingerprints: bool) -> PerfectHashOptions {
+        PerfectHashOptions::new().with_fingerprints(fingerprints)
+    }
 
     /// A directory of this test's own. Shared temp names would be enough for the files themselves,
     /// but one test below asserts that *no* `.tmp` is left behind, and the tests run in parallel:
@@ -1371,7 +2065,7 @@ mod stream_build_tests {
         );
         assert_eq!(std::fs::read(&direct).unwrap(), want);
         let spilled = tmp("fp-spilled.bmp");
-        PerfectHashIndex::build_to_file_windowed(&spilled, || keys.iter(), || Ok(()), 64, true)
+        PerfectHashIndex::build_to_file_windowed(&spilled, || keys.iter(), || Ok(()), 64, fp(true))
             .unwrap();
         assert_eq!(std::fs::read(&spilled).unwrap(), want);
         // SAFETY: a file this test just wrote, and nothing else touches it.
@@ -1405,8 +2099,14 @@ mod stream_build_tests {
         );
         assert_eq!(std::fs::read(&direct).unwrap(), want);
         let spilled = tmp("overflow-spilled.bmp");
-        PerfectHashIndex::build_to_file_windowed(&spilled, || keys.iter(), || Ok(()), 64, false)
-            .unwrap();
+        PerfectHashIndex::build_to_file_windowed(
+            &spilled,
+            || keys.iter(),
+            || Ok(()),
+            64,
+            fp(false),
+        )
+        .unwrap();
         assert_eq!(std::fs::read(&spilled).unwrap(), want);
         // SAFETY: a file this test just wrote, and nothing else touches it.
         let mapped = unsafe { PerfectHashIndex::load_mmap(&direct) }.unwrap();
@@ -1466,6 +2166,8 @@ mod stream_build_tests {
             tag,
             data_start: 0,
             data_len,
+            rank_w: 0,
+            hash: HashRevision::Shared,
             window: 4,
         };
         let windows = data_len.div_ceil(layout.window);
@@ -1489,6 +2191,8 @@ mod stream_build_tests {
             tag,
             data_start: 0,
             data_len,
+            rank_w: 0,
+            hash: HashRevision::Shared,
             window: 64,
         };
         assert_eq!(layout.span(0).len(), 3);
@@ -1518,9 +2222,14 @@ mod stream_build_tests {
         let wide = tmp("win_wide.bmp");
         let narrow = tmp("win_narrow.bmp");
         PerfectHashIndex::build_to_file(&wide, || keys.iter()).unwrap();
-        let n =
-            PerfectHashIndex::build_to_file_windowed(&narrow, || keys.iter(), || Ok(()), 64, false)
-                .unwrap();
+        let n = PerfectHashIndex::build_to_file_windowed(
+            &narrow,
+            || keys.iter(),
+            || Ok(()),
+            64,
+            fp(false),
+        )
+        .unwrap();
         assert_eq!(n, keys.len());
 
         let (a, b) = (
@@ -1559,7 +2268,7 @@ mod stream_build_tests {
     fn build_to_file_lays_out_two_byte_blocks_for_long_keys() {
         let keys: Vec<String> = (0..300).map(|i| format!("{i:040}")).collect();
         let path = tmp("wide_blocks.bmp");
-        PerfectHashIndex::build_to_file_windowed(&path, || keys.iter(), || Ok(()), 512, false)
+        PerfectHashIndex::build_to_file_windowed(&path, || keys.iter(), || Ok(()), 512, fp(false))
             .unwrap();
 
         let in_memory = PerfectHashIndex::build(&keys).unwrap();
@@ -1599,7 +2308,7 @@ mod stream_build_tests {
                 || keys.iter(),
                 || Ok(()),
                 window,
-                false,
+                fp(false),
             )
             .unwrap();
             // SAFETY: written by this crate a line above.
@@ -1632,7 +2341,7 @@ mod stream_build_tests {
             || keys.iter(),
             || Ok(()),
             128 << 10,
-            false,
+            fp(false),
         )
         .unwrap();
         let (a, b) = (
@@ -1668,7 +2377,7 @@ mod stream_build_tests {
             },
             || Ok(()),
             16,
-            false,
+            fp(false),
         )
         .unwrap_err();
         assert!(matches!(err, IndexError::Build(_)), "{err}");
@@ -1690,7 +2399,7 @@ mod stream_build_tests {
         let keys: Vec<String> = (0..300).map(|i| format!("k{i:04}")).collect();
         let path = tmp("win_spill.bmp");
         let dir = path.parent().unwrap().to_path_buf();
-        PerfectHashIndex::build_to_file_windowed(&path, || keys.iter(), || Ok(()), 16, false)
+        PerfectHashIndex::build_to_file_windowed(&path, || keys.iter(), || Ok(()), 16, fp(false))
             .unwrap();
 
         // A source that replays a different key set: pass two fails after the spill exists.
@@ -1707,7 +2416,7 @@ mod stream_build_tests {
             },
             || Ok(()),
             16,
-            false,
+            fp(false),
         )
         .unwrap_err();
         assert!(matches!(err, IndexError::Build(_)), "{err}");
@@ -2294,14 +3003,29 @@ mod tests {
     fn a_merged_arena_is_the_same_on_every_build() {
         let keys: Vec<String> = (0..20_000).map(|i| (i * 7).to_string()).collect();
         for fingerprints in [false, true] {
-            let first = PerfectHashIndex::build_with(&keys, fingerprints).unwrap();
+            let first = PerfectHashIndex::build_with(
+                &keys,
+                PerfectHashOptions::new().with_fingerprints(fingerprints),
+            )
+            .unwrap();
             assert_eq!(split_tag(&first), 0x13, "numbers merge");
             let blob = first.to_bytes().unwrap();
-            let again = PerfectHashIndex::build_with(&keys, fingerprints).unwrap();
+            let again = PerfectHashIndex::build_with(
+                &keys,
+                PerfectHashOptions::new().with_fingerprints(fingerprints),
+            )
+            .unwrap();
             assert!(again.to_bytes().unwrap() == blob);
             std::thread::scope(|scope| {
                 let builds: Vec<_> = (0..4)
-                    .map(|_| scope.spawn(|| PerfectHashIndex::build_with(&keys, fingerprints)))
+                    .map(|_| {
+                        scope.spawn(|| {
+                            PerfectHashIndex::build_with(
+                                &keys,
+                                PerfectHashOptions::new().with_fingerprints(fingerprints),
+                            )
+                        })
+                    })
                     .collect();
                 for build in builds {
                     assert!(build.join().unwrap().unwrap().to_bytes().unwrap() == blob);
@@ -2347,7 +3071,11 @@ mod tests {
                     .collect()
             };
             for fingerprints in [false, true] {
-                let idx = PerfectHashIndex::build_with(&keys, fingerprints).unwrap();
+                let idx = PerfectHashIndex::build_with(
+                    &keys,
+                    PerfectHashOptions::new().with_fingerprints(fingerprints),
+                )
+                .unwrap();
                 let is_merged = split_tag(&idx) == 0x13;
                 let got = idx.to_bytes().unwrap().len();
                 let blocked = blocked_blob(idx).len();
@@ -2408,5 +3136,323 @@ mod tests {
         let empty = PerfectHashIndex::from_bytes(&empty.to_bytes().unwrap()).unwrap();
         assert!(empty.has_fingerprints());
         assert_eq!(empty.id("key-7"), None);
+    }
+}
+
+#[cfg(test)]
+mod revision_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    /// Keys to 16 bytes and past 32, an empty one and some outside ASCII, so both paths of the own
+    /// hash run and a merged arena can win against a blocked one.
+    fn sample_keys() -> Vec<String> {
+        let mut keys: Vec<String> = (0..3_000u32)
+            .map(|i| match i % 4 {
+                0 => format!("k{i}"),
+                1 => format!("a-key-past-sixteen-bytes-{i:05}"),
+                2 => format!("{}{i}", "long/".repeat(1 + (i % 9) as usize)),
+                _ => format!("é{i:x}"),
+            })
+            .collect();
+        keys.push(String::new());
+        keys
+    }
+
+    fn options_of(bits: u8) -> PerfectHashOptions {
+        let hash = if bits & 8 != 0 {
+            HashRevision::Own
+        } else {
+            HashRevision::Shared
+        };
+        PerfectHashOptions::new()
+            .with_sorted_ids(bits & 1 != 0)
+            .with_key_lookup(bits & 2 != 0)
+            .with_fingerprints(bits & 4 != 0)
+            .with_hash(hash)
+    }
+
+    /// What `options` promise over `sorted`, the distinct keys in order: ranks under sorted ids,
+    /// a permutation otherwise; `key` inverting `id` wherever the index keeps the way back.
+    fn assert_answers(idx: &PerfectHashIndex, options: PerfectHashOptions, sorted: &[&str]) {
+        assert_eq!(idx.len(), sorted.len());
+        let mut seen = vec![false; sorted.len()];
+        for (rank, key) in sorted.iter().enumerate() {
+            let id = idx
+                .id(key)
+                .unwrap_or_else(|| panic!("{key:?} missing under {options:?}"));
+            if options.sorted_ids {
+                assert_eq!(id as usize, rank, "{key:?} under {options:?}");
+            }
+            assert!(!std::mem::replace(&mut seen[id as usize], true));
+            assert_eq!(idx.id_unchecked(key), id);
+            let back = if options.sorted_ids && !options.key_lookup {
+                None
+            } else {
+                Some(*key)
+            };
+            assert_eq!(idx.key(id), back);
+        }
+        assert_eq!(idx.key(sorted.len() as u32), None);
+        let strangers: Vec<String> = sorted.iter().map(|k| format!("{k}\u{1}")).collect();
+        for s in &strangers {
+            assert_eq!(idx.id(s), None);
+            assert!((idx.id_unchecked(s) as usize) < sorted.len().max(1));
+        }
+        let batch: Vec<&str> = sorted
+            .iter()
+            .copied()
+            .chain(strangers.iter().map(String::as_str))
+            .collect();
+        let singly: Vec<Option<u32>> = batch.iter().map(|k| idx.id(k)).collect();
+        assert_eq!(idx.ids_of(&batch), singly);
+    }
+
+    #[test]
+    fn every_choice_of_options_answers_and_round_trips() {
+        let keys = sample_keys();
+        let sorted: Vec<&str> = keys
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut merged_ranked = false;
+        for bits in 0..16 {
+            let options = options_of(bits);
+            let idx = PerfectHashIndex::build_with_options(&keys, options).unwrap();
+            let reported = if options.sorted_ids {
+                options
+            } else {
+                options.with_key_lookup(true)
+            };
+            assert_eq!(idx.options(), reported);
+            merged_ranked |= options.sorted_ids && split_tag(&idx) == 0x13;
+            let blob = idx.to_bytes().unwrap();
+            let magic: &[u8] = if options.flags() == 0 {
+                b"BMP9"
+            } else {
+                b"BMPA"
+            };
+            assert_eq!(&blob[..4], magic);
+            assert_eq!(blob.len(), idx.serialized_len().unwrap());
+            assert_answers(&idx, options, &sorted);
+            for verify in [true, false] {
+                let back =
+                    PerfectHashIndex::from_shared(SharedBytes::copy_of(&blob), verify).unwrap();
+                assert_eq!(back.options(), reported);
+                assert_answers(&back, options, &sorted);
+                assert_eq!(back.to_bytes().unwrap(), blob);
+            }
+            let again = PerfectHashIndex::build_with_options(keys.iter().rev(), options).unwrap();
+            assert_eq!(again.to_bytes().unwrap(), blob);
+        }
+        assert!(merged_ranked, "no build with sorted ids merged its keys");
+        let plain = PerfectHashIndex::build(&keys).unwrap().to_bytes().unwrap();
+        let options = PerfectHashOptions::new();
+        let built = PerfectHashIndex::build_with_options(&keys, options).unwrap();
+        assert_eq!(built.to_bytes().unwrap(), plain);
+    }
+
+    #[test]
+    fn sorted_ids_are_the_ranks_of_a_btree_set() {
+        use proptest::prelude::*;
+        let keys = prop::collection::vec("[ab]{0,3}|[a-z]{17,40}|é{0,9}", 0..120);
+        // The zero-factor family shares the own hash: under it these keys are one run.
+        let run = prop::collection::vec("[a-z0-9]{8}", 0..24);
+        let config = proptest::test_runner::Config::with_cases(48);
+        let mut runner = proptest::test_runner::TestRunner::new(config);
+        runner
+            .run(&(keys, run, 0..16u8), |(mut keys, run, bits)| {
+                keys.extend(run.iter().map(|free| crate::hash::zero_factor_key(free)));
+                let options = options_of(bits);
+                let idx = PerfectHashIndex::build_with_options(&keys, options).unwrap();
+                let oracle: BTreeSet<&str> = keys.iter().map(String::as_str).collect();
+                let sorted: Vec<&str> = oracle.iter().copied().collect();
+                assert_answers(&idx, options, &sorted);
+                let blob = idx.to_bytes().unwrap();
+                assert_answers(
+                    &PerfectHashIndex::from_bytes(&blob).unwrap(),
+                    options,
+                    &sorted,
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// Ten thousand keys of the zero-factor family share all 128 bits of the own hash: one slot,
+    /// a run of 9 999 beside it. Every key is answered, and no lookup — hit or miss — compares
+    /// more than ⌈log₂ 10 000⌉ = 14 keys of the run, plus the one at the slot.
+    #[test]
+    fn ten_thousand_keys_sharing_the_own_hash_are_found_by_bisection() {
+        let keys: Vec<String> = (0..10_000)
+            .map(|i| crate::hash::zero_factor_key(&format!("{i:08}")))
+            .collect();
+        let shared = own_hash_pair_bytes(keys[0].as_bytes());
+        assert!(
+            keys.iter()
+                .all(|k| own_hash_pair_bytes(k.as_bytes()) == shared)
+        );
+        let bound = (usize::BITS - (keys.len() - 1).leading_zeros()) as usize;
+        assert_eq!(bound, 14);
+        let mut sorted = keys.clone();
+        sorted.sort_unstable();
+        let strangers: Vec<String> = (10_000..10_200)
+            .map(|i| crate::hash::zero_factor_key(&format!("{i:08}")))
+            .collect();
+        for bits in [8, 9, 11, 13, 15] {
+            let options = options_of(bits);
+            let idx = PerfectHashIndex::build_with_options(&keys, options).unwrap();
+            assert_eq!(idx.side.len(), keys.len() - 1);
+            let compares = |key: &str| {
+                RUN_COMPARES.with(|c| c.set(0));
+                let id = idx.id(key);
+                (id, RUN_COMPARES.with(std::cell::Cell::get))
+            };
+            let mut worst = 0;
+            for (rank, key) in sorted.iter().enumerate() {
+                let (id, n) = compares(key);
+                let id = id.unwrap();
+                worst = worst.max(n);
+                if options.sorted_ids {
+                    assert_eq!(id as usize, rank);
+                }
+                if options.key_lookup || !options.sorted_ids {
+                    assert_eq!(idx.key(id), Some(key.as_str()));
+                }
+            }
+            for key in &strangers {
+                let (id, n) = compares(key);
+                assert_eq!(id, None);
+                worst = worst.max(n);
+            }
+            assert!(worst <= bound, "{worst} compares under {options:?}");
+        }
+    }
+
+    /// Each field of a `BMPA` header out of its grammar, behind a valid header checksum so the
+    /// field is what is refused; every truncation too.
+    #[test]
+    fn a_bmpa_header_outside_its_grammar_is_refused() {
+        let options = options_of(1 | 2 | 8);
+        let good = PerfectHashIndex::build_with_options(["alpha", "beta", "gamma"], options)
+            .unwrap()
+            .to_bytes()
+            .unwrap();
+        let reseal = |mut blob: Vec<u8>| {
+            let check = crate::blob::hash_bytes(&blob[..CHECKED_VA]) as u32;
+            blob[CHECKED_VA..HEADER_VA].copy_from_slice(&check.to_le_bytes());
+            blob
+        };
+        assert_eq!(reseal(good.clone()), good);
+        let cases = [
+            (24, 0x08 | OWN_HASH, "an unknown flag"),
+            (24, KEY_LOOKUP, "neither the own hash nor sorted ids"),
+            (24, OWN_HASH | KEY_LOOKUP, "key lookup without sorted ids"),
+            (25, 2, "a rank width n does not need"),
+            (26, 1, "a reserved byte"),
+            (27, 1, "a reserved byte"),
+        ];
+        for (at, value, what) in cases {
+            let mut bad = good.clone();
+            bad[at] = value;
+            let bad = reseal(bad);
+            for verify in [true, false] {
+                let parsed = PerfectHashIndex::from_shared(SharedBytes::copy_of(&bad), verify);
+                assert!(parsed.is_err(), "{what} was accepted");
+            }
+        }
+        for verify in [true, false] {
+            for k in 0..good.len() {
+                let cut = SharedBytes::from_owned(good[..k].to_vec());
+                assert!(
+                    PerfectHashIndex::parse_frame(&cut, verify).is_err(),
+                    "cut to {k}"
+                );
+            }
+        }
+        for at in 0..HEADER_VA {
+            let mut bad = good.clone();
+            bad[at] ^= 0x40;
+            assert!(
+                PerfectHashIndex::from_bytes(&bad).is_err(),
+                "header byte {at}"
+            );
+        }
+    }
+
+    /// A mapped load checks no payload, so every byte past the header is flipped and loaded that
+    /// way: whatever loads answers ids below `n` and never reads outside a section.
+    #[test]
+    fn a_crafted_bmpa_blob_never_answers_past_n() {
+        let keys: Vec<String> = (0..200).map(|i| format!("key-{i:04}")).collect();
+        let n = keys.len();
+        for bits in [1 | 2 | 8, 1 | 2 | 4, 1 | 8, 8 | 4] {
+            let blob = PerfectHashIndex::build_with_options(&keys, options_of(bits))
+                .unwrap()
+                .to_bytes()
+                .unwrap();
+            for at in HEADER_VA..blob.len() {
+                for flip in [0x01, 0xff] {
+                    let mut bad = blob.clone();
+                    bad[at] ^= flip;
+                    let Ok(idx) = PerfectHashIndex::from_shared(SharedBytes::copy_of(&bad), false)
+                    else {
+                        continue;
+                    };
+                    for key in keys.iter().step_by(9) {
+                        assert!(idx.id(key).is_none_or(|id| (id as usize) < n));
+                        assert!((idx.id_unchecked(key) as usize) < n);
+                    }
+                    for id in [0, n as u32 / 2, n as u32 - 1, n as u32] {
+                        let _ = idx.key(id);
+                    }
+                    let ids = idx.ids_of(&keys[..20]);
+                    assert!(ids.iter().flatten().all(|&id| (id as usize) < n));
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn build_to_file_with_options_writes_what_the_in_memory_build_answers() {
+        let keys = sample_keys();
+        let sorted: Vec<&str> = keys
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let dir = std::env::temp_dir().join(format!("lexindex_bmpa_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for bits in 0..16 {
+            let options = options_of(bits);
+            let path = dir.join(format!("{bits}.bmp"));
+            for window in [SPILL_WINDOW, 64] {
+                PerfectHashIndex::build_to_file_windowed(
+                    &path,
+                    || sorted.iter(),
+                    || Ok(()),
+                    window,
+                    options,
+                )
+                .unwrap();
+                let streamed = PerfectHashIndex::load(&path).unwrap();
+                assert_answers(&streamed, options, &sorted);
+                let mut built = PerfectHashIndex::build_with_options(&keys, options).unwrap();
+                if split_tag(&built) != split_tag(&streamed) {
+                    built = PerfectHashIndex::from_bytes(&blocked_blob(built)).unwrap();
+                }
+                assert_eq!(std::fs::read(&path).unwrap(), built.to_bytes().unwrap());
+            }
+            if options.sorted_ids {
+                let unsorted = || sorted.iter().rev();
+                let err = PerfectHashIndex::build_to_file_with_options(&path, unsorted, options);
+                assert!(matches!(err, Err(IndexError::Build(_))));
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

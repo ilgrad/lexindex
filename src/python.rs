@@ -874,7 +874,7 @@ impl PyPerfectHashIndex {
                     Ok(())
                 }
             },
-            fingerprints,
+            crate::PerfectHashOptions::new().with_fingerprints(fingerprints),
         );
         if let Some(e) = err.borrow_mut().take() {
             return Err(e);

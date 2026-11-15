@@ -140,6 +140,33 @@ pub(crate) struct StringArena {
     plain: u8, // the tag without `OVERFLOW`, which only a block's marker or a merged escape reads
     tag: u8, // NARROW, WIDE, BLOCK_U8 or BLOCK_U16 (those two also `| WIDE_BASE`, `| OVERFLOW`), any `| FP`
     packed: Packed, // a merged arena's entry geometry; unused by every other layout
+    ranked: bool, // every slot stores its key's rank: see [`rank_bits`]
+    rank_w: usize, // a ranked arena's rank bytes before each key; 0 when unranked or merged
+    rank_shift: u32, // `32 - 8 * rank_w`: the rank is the top of the word that ends at the key
+    // Where slot 0's key starts, `data_start + rank_w`, and the bytes the keys take,
+    // `data_len - rank_w * n`: a blocked span within `keys_len` is inside the data with its ranks.
+    // `data_start` and `data_len` when unranked.
+    rank_base: usize,
+    keys_len: usize,
+}
+
+/// The bits a rank of `n` keys takes, the fewest that hold `n - 1` and one at least: a ranked
+/// arena's merged entries carry a field this wide, the inverse table of a ranked
+/// `PerfectHashIndex` entries this wide.
+///
+/// A ranked arena stores beside each key its rank, the key's position among the keys in byte
+/// order. Under every layout but the merged one the rank is [`rank_bytes`] little-endian bytes in
+/// front of the key's own, so that the compare a lookup makes fetches the line it is on; the
+/// offsets still count the keys' bytes alone, and slot `i`'s key starts `rank_bytes · (i + 1)` past
+/// where they say. A merged entry holds it above its start, `field | start << len_bits | rank <<
+/// (len_bits + start_bits)`. Nothing in the arena says it is ranked: the index around it does.
+pub(crate) fn rank_bits(n: usize) -> u32 {
+    u64::BITS - (n.max(2) as u64 - 1).leading_zeros()
+}
+
+/// The whole bytes [`rank_bits`] fills, one to four.
+pub(crate) fn rank_bytes(n: usize) -> usize {
+    rank_bits(n).div_ceil(8) as usize
 }
 
 /// What a merged arena's header says about its entries.
@@ -156,6 +183,9 @@ struct Packed {
     /// The field value that sends a length to the overflow table; `u64::MAX`, which no field
     /// holds, when the field has no bits and every key is `min_len` long.
     escape: u64,
+    /// A ranked arena's: the start field's mask, and the shift that leaves the rank.
+    start_mask: u64,
+    rank_shift: u32,
 }
 
 /// Whether every byte is below 0x80, by words that overlap at the end: no walk over the last bytes,
@@ -215,7 +245,7 @@ impl StringArena {
     {
         let items = items.into_iter();
         let (n, data_len) = Self::totals(items.clone());
-        Self::assemble(items, n, data_len, None, NARROW_LIMIT)
+        Self::assemble(items, n, data_len, None, NARROW_LIMIT, None)
             .expect("totals came from the iterator itself")
     }
 
@@ -248,6 +278,16 @@ impl StringArena {
         Self::build_exact_limited(items, n, data_len, fps, NARROW_LIMIT)
     }
 
+    /// [`build_exact`](Self::build_exact) with each key's rank in front of it: the blocked arena a
+    /// streamed build of sorted ids writes.
+    #[cfg(test)]
+    pub(crate) fn build_exact_ranked(keys: &[&str], fps: Option<&[u8]>, ranks: &[u32]) -> Self {
+        let data_len = keys.iter().map(|k| k.len()).sum();
+        let items = keys.iter();
+        Self::assemble(items, keys.len(), data_len, fps, NARROW_LIMIT, Some(ranks))
+            .expect("one fingerprint and one rank a key")
+    }
+
     /// [`build_exact`](Self::build_exact) with the data length past which bases are `u64`
     /// injected, so a test reaches the layouts a 4 GiB arena takes with a 40-byte one.
     pub(crate) fn build_exact_limited<I, S>(
@@ -263,11 +303,11 @@ impl StringArena {
         S: AsRef<str>,
     {
         let items = items.into_iter();
-        match Self::assemble(items.clone(), n, data_len, fps, limit) {
+        match Self::assemble(items.clone(), n, data_len, fps, limit, None) {
             Some(arena) => arena,
             None => {
                 let (n, data_len) = Self::totals(items.clone());
-                Self::assemble(items, n, data_len, fps, limit).expect(
+                Self::assemble(items, n, data_len, fps, limit, None).expect(
                     "totals came from the iterator itself, one fingerprint per string, no key \
                      past u32::MAX bytes",
                 )
@@ -284,35 +324,56 @@ impl StringArena {
     /// still paid for it — see [`crate::superstring`] for what that costs — unless
     /// [`merge_cannot_win`] says so from a sample first. It is gone before the blocked arena is
     /// laid out.
+    ///
+    /// `ranked` stores each key's rank beside it ([`rank_bits`]): its index in `keys`, which are
+    /// sorted.
     pub(crate) fn build_cheapest<S: AsRef<str>>(
         keys: &[S],
         order: &[u32],
         data_len: usize,
         fps: Option<&[u8]>,
+        ranked: bool,
     ) -> Self {
         let in_order = || order.iter().map(|&k| keys[k as usize].as_ref());
         let lens: Option<Vec<u32>> = in_order().map(|k| u32::try_from(k.len()).ok()).collect();
+        let ranks = ranked.then_some(order);
         if let Some(lens) = lens {
-            let blocked = blocked_len(&lens, data_len, fps.is_some(), NARROW_LIMIT);
+            let rank_data = if ranked { rank_bytes(order.len()) } else { 0 } * order.len();
+            let blocked = blocked_len(&lens, data_len, fps.is_some(), NARROW_LIMIT)
+                .and_then(|b| b.checked_add(rank_data));
+            let rank_field = if ranked { rank_bits(order.len()) } else { 0 };
             let hopeless = blocked.is_some_and(|blocked| {
-                merge_cannot_win(keys, order, &lens, data_len, fps.is_some(), blocked)
+                merge_cannot_win(
+                    keys,
+                    order,
+                    &lens,
+                    data_len,
+                    fps.is_some(),
+                    rank_field,
+                    blocked,
+                )
             });
             if !hopeless {
-                if let Some(merged) = Self::merged(keys, order, &lens, fps, blocked) {
+                if let Some(merged) = Self::merged(keys, order, &lens, fps, blocked, ranks) {
                     return merged;
                 }
             }
         }
-        Self::build_exact(in_order(), order.len(), data_len, fps)
+        Self::assemble(in_order(), order.len(), data_len, fps, NARROW_LIMIT, ranks).expect(
+            "totals came from the keys themselves, one fingerprint per string, no key past \
+             u32::MAX bytes",
+        )
     }
 
-    /// The merged arena, if it comes out smaller than `beat` bytes.
+    /// The merged arena, if it comes out smaller than `beat` bytes; ranked when `ranks` gives the
+    /// rank of each slot.
     fn merged<S: AsRef<str>>(
         keys: &[S],
         order: &[u32],
         lens: &[u32],
         fps: Option<&[u8]>,
         beat: Option<usize>,
+        ranks: Option<&[u32]>,
     ) -> Option<Self> {
         if fps.is_some_and(|f| f.len() != order.len()) {
             return None;
@@ -325,36 +386,44 @@ impl StringArena {
             .map(|(&k, &len)| (starts[k as usize], len))
             .collect();
         drop(starts);
-        let shape = MergedShape::of(&spans, data.len(), fps.is_some())?;
+        let rank_field = if ranks.is_some() {
+            rank_bits(order.len())
+        } else {
+            0
+        };
+        let shape = MergedShape::of(&spans, data.len(), fps.is_some(), rank_field)?;
         if beat.is_some_and(|beat| shape.bytes >= beat) {
             return None;
         }
-        let blob = lay_out_merged(data, &spans, fps, &shape);
+        let blob = lay_out_merged(data, &spans, fps, ranks, &shape);
         Some(
-            Self::from_shared(SharedBytes::from_owned(blob)).expect("freshly built arena is valid"),
+            Self::from_shared(SharedBytes::from_owned(blob), ranks.is_some())
+                .expect("freshly built arena is valid"),
         )
     }
 
     /// Write the whole arena into one buffer sized for `n` strings holding `data_len` bytes.
-    /// `None` if the iterator disagrees with either total, `fps` is not one per string, or a key
-    /// is longer than `u32::MAX` bytes — the caller decides what to do about it.
+    /// `None` if the iterator disagrees with either total, `fps` or `ranks` is not one per string,
+    /// or a key is longer than `u32::MAX` bytes — the caller decides what to do about it.
     fn assemble<I, S>(
         items: I,
         n: usize,
         data_len: usize,
         fps: Option<&[u8]>,
         limit: usize,
+        ranks: Option<&[u32]>,
     ) -> Option<Self>
     where
         I: Iterator<Item = S>,
         S: AsRef<str>,
     {
-        if fps.is_some_and(|f| f.len() != n) {
+        if fps.is_some_and(|f| f.len() != n) || ranks.is_some_and(|r| r.len() != n) {
             return None;
         }
-        let blob = Self::lay_out_blocked(items, n, data_len, fps, limit)?;
+        let blob = Self::lay_out_blocked(items, n, data_len, fps, limit, ranks)?;
         Some(
-            Self::from_shared(SharedBytes::from_owned(blob)).expect("freshly built arena is valid"),
+            Self::from_shared(SharedBytes::from_owned(blob), ranks.is_some())
+                .expect("freshly built arena is valid"),
         )
     }
 
@@ -372,6 +441,7 @@ impl StringArena {
         data_len: usize,
         fps: Option<&[u8]>,
         limit: usize,
+        ranks: Option<&[u32]>,
     ) -> Option<Vec<u8>>
     where
         I: Iterator<Item = S>,
@@ -380,12 +450,16 @@ impl StringArena {
         let wide = if data_len > limit { WIDE_BASE } else { 0 };
         let optimistic_tag = tag_with(BLOCK_U8 | wide, fps.is_some());
         let optimistic = prefix_len(optimistic_tag, n)?;
-        let mut blob = Vec::with_capacity(optimistic + data_len);
+        let w = if ranks.is_some() { rank_bytes(n) } else { 0 };
+        let mut blob = Vec::with_capacity(optimistic + data_len + w * n);
         blob.resize(optimistic, 0);
         let mut lens: Vec<u32> = Vec::with_capacity(n);
         for s in items {
             if lens.len() == n {
                 return None; // more strings than the header was sized for
+            }
+            if let Some(ranks) = ranks {
+                blob.extend_from_slice(&ranks[lens.len()].to_le_bytes()[..w]);
             }
             let bytes = s.as_ref().as_bytes();
             blob.extend_from_slice(bytes);
@@ -395,7 +469,8 @@ impl StringArena {
         if lens.len() != n {
             return None;
         }
-        let tag = tag_for(&lens, written, fps.is_some(), limit);
+        // The offsets, and the bases with them, count the keys' bytes alone.
+        let tag = tag_for(&lens, written - w * n, fps.is_some(), limit);
         let needed = prefix_len(tag, n)?;
         if needed != optimistic {
             move_data(&mut blob, optimistic, written, needed);
@@ -506,6 +581,7 @@ impl StringArena {
     /// counts against it. Any other layout takes the general read, which `F` need not match.
     #[inline(always)]
     fn holds_in<const F: usize>(&self, i: usize, key: &[u8], want: Option<u8>) -> bool {
+        debug_assert!(!self.ranked, "a ranked arena answers `rank_if_holds`");
         if i >= self.n {
             return false;
         }
@@ -608,6 +684,9 @@ impl StringArena {
         ahead: usize,
     ) -> Vec<Option<(usize, usize)>> {
         let tag = self.plain;
+        if self.ranked {
+            return self.ranked_spans(slots, fps, ahead);
+        }
         if tag == MERGED {
             self.merged_spans::<0>(slots, fps, ahead)
         } else if tag == MERGED | FP {
@@ -772,10 +851,11 @@ impl StringArena {
             // SAFETY: `i < n`, just checked, the layout is merged, `F` follows the tag's `FP` bit,
             // and `bytes` is the arena's blob.
             return unsafe {
-                if self.tag & FP != 0 {
-                    self.merged_entry::<1>(bytes, i, want)
-                } else {
-                    self.merged_entry::<0>(bytes, i, want)
+                match (self.tag & FP != 0, self.ranked) {
+                    (true, false) => self.merged_entry::<1>(bytes, i, want),
+                    (false, false) => self.merged_entry::<0>(bytes, i, want),
+                    (true, true) => self.merged_ranked::<1>(bytes, i, want).map(|e| (e.0, e.1)),
+                    (false, true) => self.merged_ranked::<0>(bytes, i, want).map(|e| (e.0, e.1)),
                 }
             };
         }
@@ -792,10 +872,12 @@ impl StringArena {
     ) -> Option<((usize, usize), u8)> {
         let overflow = || &bytes[self.data_end..self.overflow_end];
         let ((lo, hi), fp) = entry_of(bytes, overflow, self.tag, self.n, i, want)?;
-        if hi > self.data_len {
+        if hi > self.keys_len {
             return None;
         }
-        Some(((self.data_start + lo, self.data_start + hi), fp))
+        // Behind the rank bytes of slots `0..=i`: none when unranked.
+        let at = self.rank_base + self.rank_w * i;
+        Some(((at + lo, at + hi), fp))
     }
 
     /// [`entry`](Self::entry) under the merged layout: the fingerprint, from its row when `F` says
@@ -852,6 +934,182 @@ impl StringArena {
         Some(((lo, lo + len as usize), fp))
     }
 
+    /// [`merged_entry`](Self::merged_entry) of a ranked arena, and the rank its entry holds, not
+    /// yet held to `n`: the start is the field between the length and the rank.
+    ///
+    /// # Safety
+    ///
+    /// As for `merged_entry`.
+    #[inline(always)]
+    unsafe fn merged_ranked<const F: usize>(
+        &self,
+        bytes: &[u8],
+        i: usize,
+        want: Option<u8>,
+    ) -> Option<((usize, usize), u8, u64)> {
+        // SAFETY: as in `merged_entry`.
+        let fp = if F == 1 {
+            unsafe { *bytes.get_unchecked(HEADER + PARAMS + i) }
+        } else {
+            0
+        };
+        if F == 1 && want.is_some_and(|w| w != fp) {
+            return None;
+        }
+        let p = self.packed;
+        let bit = i as u64 * u64::from(p.width);
+        let table = HEADER + PARAMS + F * self.n;
+        let at = table + (bit / 8) as usize;
+        debug_assert!(i < self.n && at + 8 <= self.data_start && self.data_start <= bytes.len());
+        // SAFETY: as in `merged_entry`; the rank field is inside the entry's width.
+        let raw = u64::from_le_bytes(
+            unsafe { bytes.get_unchecked(at..at + 8) }
+                .try_into()
+                .unwrap(),
+        );
+        let word = (raw >> (bit % 8)) & p.mask;
+        let (start, field) = ((word >> p.len_bits) & p.start_mask, word & p.field_mask);
+        let len = if field == p.escape {
+            escaped_len(&bytes[self.data_end..self.overflow_end], i)? as u64
+        } else {
+            u64::from(p.min_len) + field
+        };
+        if start + len > self.data_len as u64 {
+            return None;
+        }
+        let lo = self.data_start + start as usize;
+        Some(((lo, lo + len as usize), fp, word >> p.rank_shift))
+    }
+
+    /// The rank slot `i` of a ranked arena stores, if its key is `key`: what
+    /// [`holds`](Self::holds) answers `true` to. A rank of `n` or more, which only a crafted blob
+    /// holds, answers `None`, as a different key does.
+    #[inline(always)]
+    pub(crate) fn rank_if_holds(&self, i: usize, key: &[u8]) -> Option<u32> {
+        self.rank_in::<0>(i, key, None)
+    }
+
+    /// [`rank_if_holds`](Self::rank_if_holds) with the fingerprint filter of
+    /// [`holds_matching`](Self::holds_matching).
+    #[inline(always)]
+    pub(crate) fn rank_if_holds_matching(&self, i: usize, key: &[u8], fp: u8) -> Option<u32> {
+        self.rank_in::<1>(i, key, Some(fp))
+    }
+
+    /// [`holds_in`](Self::holds_in) of a ranked arena. Where the layout reads its rank with the
+    /// key, the rank is held to `n` before the key is compared: the compare is a call, and a value
+    /// still needed after it has to be saved across it.
+    #[inline(always)]
+    fn rank_in<const F: usize>(&self, i: usize, key: &[u8], want: Option<u8>) -> Option<u32> {
+        debug_assert!(self.ranked);
+        if i >= self.n {
+            return None;
+        }
+        let bytes = self.blob.as_ref();
+        let overflow = || &bytes[self.data_end..self.overflow_end];
+        let fp = if F == 1 { FP } else { 0 };
+        let tag = self.plain;
+        let entry = if tag == BLOCK_U16 | fp {
+            let at = offsets_start_in(BLOCK_U16, NARROW, F, i);
+            // SAFETY: `i < n`, just checked, and the tag names this layout.
+            let block = unsafe { self.table_at(bytes, at, block_bytes(B_U16, 2, NARROW, F)) };
+            in_block_u16::<F, NARROW>(block, overflow, i, want)
+        } else if tag == BLOCK_U8 | fp {
+            let at = offsets_start_in(BLOCK_U8, NARROW, F, i);
+            // SAFETY: `i < n`, just checked, and the tag names this layout.
+            let block = unsafe { self.table_at(bytes, at, block_bytes(B_U8, 1, NARROW, F)) };
+            in_block_u8::<F, NARROW>(block, overflow, i, want)
+        } else if tag == MERGED | fp {
+            // SAFETY: `i < n`, just checked, the tag says merged with `FP` as `F` says, and `bytes`
+            // is the arena's blob.
+            let ((lo, hi), _, rank) = unsafe { self.merged_ranked::<F>(bytes, i, want) }?;
+            if rank >= self.n as u64 || hi - lo != key.len() {
+                return None;
+            }
+            debug_assert!(lo <= hi && hi <= self.data_end && self.data_end <= bytes.len());
+            // SAFETY: `merged_ranked` holds a span to the data, and the data is in the blob.
+            return (unsafe { bytes.get_unchecked(lo..hi) } == key).then_some(rank as u32);
+        } else {
+            let span = self.entry(i, want)?.0;
+            return (self.bytes_at(span)? == key).then(|| self.rank_at(i))?;
+        };
+        let ((lo, hi), _) = entry?;
+        // Within the keys' bytes, so within the data with the `rank_w · (i + 1)` bytes of ranks
+        // in front of it: `i < n`, and the load made `keys_len + rank_w · n` the data's length.
+        if hi > self.keys_len || hi - lo != key.len() {
+            return None;
+        }
+        let at = self.rank_base + self.rank_w * i + lo;
+        debug_assert!(at >= 4 && at + key.len() <= self.data_start + self.data_len);
+        // SAFETY: `at` is at least `data_start + rank_w`, past the arena's 9-byte header, and at
+        // most where the data ends.
+        let word = u32::from_le_bytes(
+            unsafe { bytes.get_unchecked(at - 4..at) }
+                .try_into()
+                .unwrap(),
+        );
+        let rank = word >> self.rank_shift;
+        if rank as usize >= self.n {
+            return None;
+        }
+        // SAFETY: `at + key.len()` is within the data, as above, and the load made `data_start +
+        // data_len` a position in the blob.
+        (unsafe { bytes.get_unchecked(at..at + key.len()) } == key).then_some(rank)
+    }
+
+    /// The rank of slot `i` of a ranked arena, `None` past the slots or at a rank of `n` or more.
+    pub(crate) fn rank_at(&self, i: usize) -> Option<u32> {
+        debug_assert!(self.ranked);
+        if i >= self.n {
+            return None;
+        }
+        if split(self.tag).layout == MERGED {
+            let bytes = self.blob.as_ref();
+            // SAFETY: `i < n`, just checked, the layout is merged, `F` follows the tag's `FP` bit,
+            // and `bytes` is the arena's blob.
+            let rank = unsafe {
+                if self.tag & FP != 0 {
+                    self.merged_ranked::<1>(bytes, i, None)
+                } else {
+                    self.merged_ranked::<0>(bytes, i, None)
+                }
+            }?
+            .2;
+            return u32::try_from(rank).ok().filter(|&r| (r as usize) < self.n);
+        }
+        self.rank_before(self.span(i)?.0)
+    }
+
+    /// The rank stored in the `rank_w` bytes before position `at`, the start of a key.
+    fn rank_before(&self, at: usize) -> Option<u32> {
+        let mut le = [0u8; 4];
+        le[..self.rank_w].copy_from_slice(self.blob.as_ref().get(at - self.rank_w..at)?);
+        Some(u32::from_le_bytes(le)).filter(|&r| (r as usize) < self.n)
+    }
+
+    /// [`spans_of`](Self::spans_of) over a ranked arena, every span read the general way.
+    fn ranked_spans(&self, slots: &[u64], fps: &[u8], ahead: usize) -> Vec<Option<(usize, usize)>> {
+        let bytes = self.blob.as_ref();
+        let merged = split(self.tag).layout == MERGED;
+        let width = u64::from(self.packed.width);
+        let table = HEADER + PARAMS + split(self.tag).fp * self.n;
+        let prefetch = |s: usize| {
+            if merged {
+                let at = table + (s as u64 * width / 8) as usize;
+                crate::blob::prefetch_byte_unchecked(bytes, at);
+                crate::blob::prefetch_byte_unchecked(bytes, at + 7);
+            } else {
+                self.prefetch_offsets(s);
+            }
+        };
+        let entry = |i, want| self.entry(i, want).map(|e| e.0);
+        if fps.is_empty() {
+            self.spans_with::<0>(slots, fps, ahead, prefetch, entry)
+        } else {
+            self.spans_with::<1>(slots, fps, ahead, prefetch, entry)
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn prefetch_span(&self, span: (usize, usize)) {
         crate::blob::prefetch_byte(self.blob.as_ref(), span.0);
@@ -873,6 +1131,11 @@ impl StringArena {
         self.blob.as_ref().get(span.0..span.1)
     }
 
+    /// The bytes of the key at slot `i`, unvalidated; `None` past the slots or at a corrupt entry.
+    pub(crate) fn bytes_of(&self, i: usize) -> Option<&[u8]> {
+        self.bytes_at(self.span(i)?)
+    }
+
     /// The serialised layout, borrowed: the arena already *is* its own blob, so writing it out
     /// never needs a copy.
     pub(crate) fn as_bytes(&self) -> &[u8] {
@@ -890,7 +1153,7 @@ impl StringArena {
     /// [`StringArena::from_shared`] (owned or memory-mapped).
     #[cfg(test)]
     pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, IndexError> {
-        Self::from_shared(SharedBytes::copy_of(bytes))
+        Self::from_shared(SharedBytes::copy_of(bytes), false)
     }
 
     /// View a shared blob without copying, validating the header (untrusted input): the tag must be
@@ -900,7 +1163,12 @@ impl StringArena {
     /// memory-mapped load stays instant (no `O(n)` scan). A merged arena's keys overlap, so its
     /// two ends say nothing about the rest and are not checked either: an entry is held inside the
     /// data where it is read, and a `&str` is only ever handed out validated.
-    pub(crate) fn from_shared(blob: SharedBytes) -> Result<Self, IndexError> {
+    ///
+    /// An arena the index around it says is `ranked` holds its ranks in the data, so the offsets
+    /// span all of it but `rank_bytes · n` bytes, and a merged entry is wider by [`rank_bits`].
+    /// Ranks are not read here, so not checked: [`rank_at`](Self::rank_at) and
+    /// [`rank_if_holds`](Self::rank_if_holds) hold each to `n` where they read it.
+    pub(crate) fn from_shared(blob: SharedBytes, ranked: bool) -> Result<Self, IndexError> {
         let bytes = blob.as_ref();
         // Header-supplied, so converted checked: a count that does not fit this platform's `usize`
         // must fail here rather than truncate on a 32-bit target.
@@ -919,7 +1187,7 @@ impl StringArena {
         };
         let merged = split(tag).layout == MERGED;
         let (data_start, merged_len, packed) = if merged {
-            let (start, len, packed) = Packed::read(bytes, tag, n)?;
+            let (start, len, packed) = Packed::read(bytes, tag, n, ranked)?;
             (start, Some(len), packed)
         } else {
             let start =
@@ -960,8 +1228,14 @@ impl StringArena {
                 plain: tag & !OVERFLOW,
                 tag,
                 packed,
+                ranked,
+                rank_w: 0,
+                rank_shift: 0,
+                rank_base: data_start,
+                keys_len: data_len,
             });
         }
+        let rank_w = if ranked { rank_bytes(n) } else { 0 };
         let overflow = || &bytes[data_end..overflow_end];
         // The two ends: the first key starts the data (so a blocked layout's first base is 0) and
         // the last one finishes it. Everything between is checked at the access that reads it.
@@ -975,7 +1249,10 @@ impl StringArena {
                 (first.0.0, last.0.1)
             }
         };
-        if ends != (0, data_len) {
+        let keys_len = rank_w
+            .checked_mul(n)
+            .and_then(|ranks| data_len.checked_sub(ranks));
+        if Some(ends) != keys_len.map(|len| (0, len)) {
             return Err(IndexError::Format("arena: offsets do not span the data"));
         }
         Ok(Self {
@@ -988,6 +1265,11 @@ impl StringArena {
             plain: tag & !OVERFLOW,
             tag,
             packed,
+            ranked,
+            rank_w,
+            rank_shift: 32 - 8 * rank_w as u32,
+            rank_base: data_start + rank_w,
+            keys_len: data_len - rank_w * n,
         })
     }
 }
@@ -995,14 +1277,20 @@ impl StringArena {
 impl Packed {
     /// The entry geometry a merged arena's header names, where its data starts, and how long it
     /// says the data is.
-    fn read(bytes: &[u8], tag: u8, n: usize) -> Result<(usize, u64, Self), IndexError> {
+    fn read(
+        bytes: &[u8],
+        tag: u8,
+        n: usize,
+        ranked: bool,
+    ) -> Result<(usize, u64, Self), IndexError> {
         let p = bytes
             .get(HEADER..HEADER + PARAMS)
             .ok_or(IndexError::Format("arena: truncated merged header"))?;
         let min_len = u32::from_le_bytes(p[..4].try_into().unwrap());
         let (len_bits, start_bits) = (u32::from(p[4]), u32::from(p[5]));
         let data_len = u64::from_le_bytes(p[6..14].try_into().unwrap());
-        let width = start_bits + len_bits;
+        let rank_field = if ranked { rank_bits(n) } else { 0 };
+        let width = start_bits + len_bits + rank_field;
         if width > MAX_WIDTH {
             return Err(IndexError::Format("arena: merged entries too wide"));
         }
@@ -1033,6 +1321,8 @@ impl Packed {
                 } else {
                     u64::MAX
                 },
+                start_mask: (1u64 << start_bits) - 1,
+                rank_shift: start_bits + len_bits,
             },
         ))
     }
@@ -1383,7 +1673,12 @@ struct MergedShape {
 }
 
 impl MergedShape {
-    fn of(spans: &[(u64, u32)], data_len: usize, fingerprints: bool) -> Option<Self> {
+    fn of(
+        spans: &[(u64, u32)],
+        data_len: usize,
+        fingerprints: bool,
+        rank_bits: u32,
+    ) -> Option<Self> {
         let min_len = spans.iter().map(|s| s.1).min()?;
         // One bit at least, so that no entry is empty: with every field zero bits wide, as one
         // key alone would have them, the eight-byte read would start where the padding ends.
@@ -1396,11 +1691,12 @@ impl MergedShape {
             start_bits,
             data_len,
             fingerprints,
+            rank_bits,
         )
     }
 
     /// The shape over `n` entries whose length fields need what `need` counts, starting below
-    /// `2^start_bits`.
+    /// `2^start_bits`, with a rank field of `rank_bits` above the start.
     fn from_need(
         need: &[usize; 34],
         n: usize,
@@ -1408,6 +1704,7 @@ impl MergedShape {
         start_bits: u32,
         data_len: usize,
         fingerprints: bool,
+        rank_bits: u32,
     ) -> Option<Self> {
         let widest = (1..need.len()).rev().find(|&b| need[b] > 0)?;
         let mut best: Option<Self> = None;
@@ -1423,7 +1720,7 @@ impl MergedShape {
             } else {
                 escaped
             };
-            let width = start_bits + len_bits;
+            let width = start_bits + len_bits + rank_bits;
             if width > MAX_WIDTH {
                 continue;
             }
@@ -1478,6 +1775,7 @@ fn merge_cannot_win<S: AsRef<str>>(
     lens: &[u32],
     data_len: usize,
     fingerprints: bool,
+    rank_bits: u32,
     blocked: usize,
 ) -> bool {
     let n = keys.len();
@@ -1492,8 +1790,16 @@ fn merge_cannot_win<S: AsRef<str>>(
     let wins_with = |rest: u64| {
         let data = (data_len as u64).saturating_sub(contained + rest);
         let start_bits = (64 - data.saturating_sub(u64::from(longest)).leading_zeros()).max(1);
-        MergedShape::from_need(&need, n, shortest, start_bits, data as usize, fingerprints)
-            .is_none_or(|shape| shape.bytes < blocked)
+        MergedShape::from_need(
+            &need,
+            n,
+            shortest,
+            start_bits,
+            data as usize,
+            fingerprints,
+            rank_bits,
+        )
+        .is_none_or(|shape| shape.bytes < blocked)
     };
     // The thirtysecond settles a key set the merge wins for a seventh of the work, so it goes alone.
     // The other two take six sevenths of the work on the key sets it loses, and go together: both
@@ -1609,7 +1915,7 @@ pub(crate) fn priced(
     // The last key starts at most its own length before the end.
     let last_start = merged_len.saturating_sub(min_len as usize);
     let start_bits = (usize::BITS - last_start.leading_zeros()).max(1);
-    match MergedShape::from_need(&need, n, min_len, start_bits, merged_len, false) {
+    match MergedShape::from_need(&need, n, min_len, start_bits, merged_len, false, 0) {
         Some(shape) if shape.bytes < blocked => shape.bytes,
         _ => blocked,
     }
@@ -1623,11 +1929,13 @@ pub(crate) fn blocked_index_len(lens: &[u32]) -> Option<usize> {
 }
 
 /// Write a merged arena: header, packed entries and their padding, the superstring, and the
-/// overflow table with its trailer when some length escapes.
+/// overflow table with its trailer when some length escapes. `ranks`, one a slot, go above each
+/// entry's start, in the field `shape` has for them.
 fn lay_out_merged(
     data: Vec<u8>,
     spans: &[(u64, u32)],
     fps: Option<&[u8]>,
+    ranks: Option<&[u32]>,
     shape: &MergedShape,
 ) -> Vec<u8> {
     let tag = tag_with(MERGED, fps.is_some()) | if shape.escaped > 0 { OVERFLOW } else { 0 };
@@ -1652,7 +1960,8 @@ fn lay_out_merged(
         } else {
             excess
         };
-        let entry = field | start << shape.len_bits;
+        let rank = ranks.map_or(0, |r| u64::from(r[slot]));
+        let entry = field | start << shape.len_bits | rank << (shape.len_bits + shape.start_bits);
         acc |= u128::from(entry) << filled;
         filled += shape.width;
         while filled >= 8 {
@@ -2400,7 +2709,7 @@ mod tests {
         sorted.sort_unstable();
         let order: Vec<u32> = (0..sorted.len() as u32).collect();
         let data_len = sorted.iter().map(|k| k.len()).sum();
-        StringArena::build_cheapest(&sorted, &order, data_len, fps)
+        StringArena::build_cheapest(&sorted, &order, data_len, fps, false)
     }
 
     /// The merged layout byte for byte. `"ab"` is a prefix of `"abd"` and costs nothing; `"cab"`
@@ -2442,7 +2751,7 @@ mod tests {
         for key in ["", "é", "x"] {
             for fps in [None, Some(&[0x5A][..])] {
                 let len = [key.len() as u32];
-                let arena = StringArena::merged(&[key], &[0], &len, fps, None).unwrap();
+                let arena = StringArena::merged(&[key], &[0], &len, fps, None, None).unwrap();
                 assert_eq!(arena.tag() & !FP, MERGED, "{key:?}");
                 let restored = StringArena::from_bytes(&arena.to_bytes()).unwrap();
                 assert_eq!((restored.get(0), restored.get(1)), (Some(key), None));
@@ -2464,7 +2773,7 @@ mod tests {
         let data_len = keys.iter().map(String::len).sum();
         let fps: Vec<u8> = (0..n).map(|i| (i * 37 + 11) as u8).collect();
         for fp in [None, Some(&fps[..])] {
-            let arena = StringArena::build_cheapest(&keys, &order, data_len, fp);
+            let arena = StringArena::build_cheapest(&keys, &order, data_len, fp, false);
             assert_eq!(arena.tag(), tag_with(MERGED | OVERFLOW, fp.is_some()));
             let restored = StringArena::from_bytes(&arena.to_bytes()).unwrap();
             for (slot, &k) in order.iter().enumerate() {
@@ -2516,7 +2825,7 @@ mod tests {
         keys.sort_unstable();
         let order: Vec<u32> = (0..keys.len() as u32).collect();
         let data_len = keys.iter().map(String::len).sum();
-        let arena = StringArena::build_cheapest(&keys, &order, data_len, None);
+        let arena = StringArena::build_cheapest(&keys, &order, data_len, None, false);
         let blocked = StringArena::build_exact(&keys, keys.len(), data_len, None);
         assert_eq!(arena.to_bytes(), blocked.to_bytes());
     }
@@ -2542,9 +2851,9 @@ mod tests {
         let (keys, order, lens, data_len) = slotted(keys);
         let blocked = blocked_len(&lens, data_len, fingerprints, NARROW_LIMIT).unwrap();
         let fps = fingerprints.then(|| vec![7u8; keys.len()]);
-        let left_out = merge_cannot_win(&keys, &order, &lens, data_len, fingerprints, blocked);
-        let wins =
-            StringArena::merged(&keys, &order, &lens, fps.as_deref(), Some(blocked)).is_some();
+        let left_out = merge_cannot_win(&keys, &order, &lens, data_len, fingerprints, 0, blocked);
+        let wins = StringArena::merged(&keys, &order, &lens, fps.as_deref(), Some(blocked), None)
+            .is_some();
         (left_out, wins)
     }
 
@@ -2561,7 +2870,7 @@ mod tests {
             assert_eq!(preflight(bracketed(1 << 14), fingerprints), (true, false));
         }
         let (keys, order, _, data_len) = slotted(bracketed(1 << 14));
-        let arena = StringArena::build_cheapest(&keys, &order, data_len, None);
+        let arena = StringArena::build_cheapest(&keys, &order, data_len, None, false);
         let in_slots = order.iter().map(|&k| keys[k as usize].as_str());
         let blocked = StringArena::build_exact(in_slots, keys.len(), data_len, None);
         assert_eq!(arena.to_bytes(), blocked.to_bytes());
@@ -2584,7 +2893,7 @@ mod tests {
             .collect();
         assert_eq!(preflight(keys.clone(), false), (false, true));
         let (keys, order, _, data_len) = slotted(keys);
-        let arena = StringArena::build_cheapest(&keys, &order, data_len, None);
+        let arena = StringArena::build_cheapest(&keys, &order, data_len, None, false);
         assert_eq!(arena.tag(), MERGED);
     }
 
@@ -2795,7 +3104,7 @@ mod tests {
         let data_len = keys.iter().map(String::len).sum();
         let fps = vec![0xA5u8; keys.len()];
         for fp in [None, Some(&fps[..])] {
-            let good = StringArena::build_cheapest(&keys, &order, data_len, fp).to_bytes();
+            let good = StringArena::build_cheapest(&keys, &order, data_len, fp, false).to_bytes();
             assert_eq!(good[8] & !(FP | OVERFLOW), MERGED);
             for at in 0..good.len() {
                 for xor in [0x01, 0x80, 0xFF] {
@@ -2886,6 +3195,7 @@ mod tests {
                     &order(&merging),
                     total(&merging),
                     fps.as_deref(),
+                    false,
                 )
             };
             let bit = if fingerprints { FP } else { 0 };

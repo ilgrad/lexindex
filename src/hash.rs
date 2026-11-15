@@ -210,7 +210,10 @@ pub(crate) fn hash_key(s: &str) -> u64 {
     hash_key_bytes(s.as_bytes())
 }
 
-/// [`hash_key`] over the key's bytes: what a lookup reading an Arrow buffer holds.
+/// [`hash_key`] over the key's bytes: what a lookup reading an Arrow buffer holds. The slot hash
+/// of `CompactHashIndex`, `ClosedHashIndex`, `HashedDictIndex`, and of a `PerfectHashIndex` on
+/// `HashRevision::Shared` — every `BMP9` blob. A `PerfectHashIndex` on `HashRevision::Own` is
+/// keyed on [`own_hash_key_bytes`] instead.
 #[inline]
 pub fn hash_key_bytes(b: &[u8]) -> u64 {
     let (a, c) = state(b);
@@ -264,6 +267,108 @@ pub fn hash_pair_bytes(b: &[u8]) -> (u64, u64) {
     )
 }
 
+/// `PerfectHashIndex`'s own slot hash, the one a `BMPA` blob is keyed on: [`hash_key_bytes`] up to
+/// 16 bytes, and above that 4.x's folded two-lane path ([`own`]). That index compares the stored
+/// key, so what `hash_key_bytes` buys over 4.x above 16 bytes — 128 bits of state, so that keys a
+/// keyless index would merge stay apart — buys it nothing, and costs it 21 to 41 instructions a
+/// lookup. What 4.x's path gives up instead is the zero-factor family: from 97 bytes, keys that
+/// share one hash at will. The index keeps such keys apart by their bytes, a run sorted by key.
+///
+/// The short path is out of line, the long one in: written inline, the short path's registers are
+/// saved and restored on every call, which the long path then pays for, 9 instructions a key.
+#[inline]
+pub(crate) fn own_hash_key_bytes(b: &[u8]) -> u64 {
+    if b.len() > 16 {
+        return own::hash_key(b);
+    }
+    short_key(b)
+}
+
+/// [`own_hash_key_bytes`] and its fingerprint, as [`hash_pair_bytes`] is to [`hash_key_bytes`].
+#[inline]
+pub(crate) fn own_hash_pair_bytes(b: &[u8]) -> (u64, u64) {
+    if b.len() > 16 {
+        return own::hash_pair(b);
+    }
+    short_pair(b)
+}
+
+#[inline(never)]
+fn short_key(b: &[u8]) -> u64 {
+    let (a, c) = round2(two_words(b));
+    merge(a ^ b.len() as u64 ^ SLOT[4], c ^ SLOT[5])
+}
+
+#[inline(never)]
+fn short_pair(b: &[u8]) -> (u64, u64) {
+    let len = b.len() as u64;
+    let (a, c) = round2(two_words(b));
+    (
+        merge(a ^ len ^ SLOT[4], c ^ SLOT[5]),
+        merge(a ^ len.rotate_left(32) ^ FP[0], c ^ FP[1]),
+    )
+}
+
+/// 4.x's key hash above 16 bytes, as 4.5.3 computed it: two lanes over the leading 32-byte blocks,
+/// each product folded to one word, then the last 32 bytes with the lanes folded in, two products
+/// side by side and one more for each hash. The constants are this module's, which are 4.x's.
+mod own {
+    use super::{FP, SLOT, r8};
+
+    /// The full product folded to one word.
+    #[inline(always)]
+    fn mum(a: u64, b: u64) -> u64 {
+        let (lo, hi) = super::wide(a, b);
+        lo ^ hi
+    }
+
+    /// The words of a key over 16 bytes: its first and last sixteen to 32 bytes; past that, the
+    /// last 32 bytes with the lane states of the blocks before them folded in.
+    #[inline(always)]
+    fn words(b: &[u8]) -> [u64; 4] {
+        let n = b.len();
+        debug_assert!(n > 16);
+        if n <= 32 {
+            // SAFETY: n is 17..=32, so the loads at 8 and n - 16 leave eight bytes each.
+            return unsafe { [r8(b, 0), r8(b, 8), r8(b, n - 16), r8(b, n - 8)] };
+        }
+        let mut s = (SLOT[6], SLOT[7]);
+        let mut p = 0;
+        while n - p > 32 {
+            // SAFETY: n - p > 32, so p + 32 <= n.
+            let w = unsafe { [r8(b, p), r8(b, p + 8), r8(b, p + 16), r8(b, p + 24)] };
+            s = (
+                mum(w[0] ^ s.0, w[1] ^ SLOT[0]),
+                mum(w[2] ^ s.1, w[3] ^ SLOT[1]),
+            );
+            p += 32;
+        }
+        let t = &b[n - 32..];
+        // SAFETY: `t` is 32 bytes long.
+        let w = unsafe { [r8(t, 0), r8(t, 8), r8(t, 16), r8(t, 24)] };
+        [w[0] ^ s.0, w[1], w[2] ^ s.1, w[3]]
+    }
+
+    #[inline(always)]
+    pub(super) fn hash_key(b: &[u8]) -> u64 {
+        let w = words(b);
+        let a = mum(w[0] ^ SLOT[0], w[1] ^ SLOT[1]);
+        let c = mum(w[2] ^ SLOT[2], w[3] ^ SLOT[3]);
+        mum(a ^ b.len() as u64 ^ SLOT[4], c ^ SLOT[5])
+    }
+
+    #[inline(always)]
+    pub(super) fn hash_pair(b: &[u8]) -> (u64, u64) {
+        let (w, len) = (words(b), b.len() as u64);
+        let a = mum(w[0] ^ SLOT[0], w[1] ^ SLOT[1]);
+        let c = mum(w[2] ^ SLOT[2], w[3] ^ SLOT[3]);
+        (
+            mum(a ^ len ^ SLOT[4], c ^ SLOT[5]),
+            mum(a ^ len.rotate_left(32) ^ FP[0], c ^ FP[1]),
+        )
+    }
+}
+
 /// Partition `hashes` (parallel to some key order) into the MPH's key set and the collided
 /// leftovers. One representative per distinct hash value — the smallest original index — goes to
 /// the MPH; every other member of a colliding group is returned as `(hash, original_index)` in
@@ -309,6 +414,14 @@ pub(crate) const DOUBLE_COLLIDING_PAIR: (&str, &str) = ("33b6a90281824ded", "800
 const ZERO_FACTOR_PREFIX: &str = "https://00089066.example.com/abcHtUToJGz";
 #[cfg(test)]
 const ZERO_FACTOR_SUFFIX: &str = "/and/fifty-six/more/bytes/of/an/ordinary/looking/path/xy";
+
+/// The member of the zero-product family whose erased eight bytes are `free`: every such key of
+/// 104 bytes shares both of [`own_hash_pair_bytes`]'s hashes, which is 4.x's path.
+#[cfg(test)]
+pub(crate) fn zero_factor_key(free: &str) -> String {
+    assert_eq!(free.len(), 8);
+    format!("{ZERO_FACTOR_PREFIX}{free}{ZERO_FACTOR_SUFFIX}")
+}
 #[cfg(test)]
 const ZERO_FACTOR_BYTES: [&str; 6] = [
     "AAAAAAAA", "victim01", "attacker", "zzzzzzzz", "12345678", "--------",
@@ -618,6 +731,73 @@ mod golden {
         );
     }
 
+    /// `BMPA` blobs are keyed on this, so it is pinned like the shared hash: 5.0's values up to 16
+    /// bytes and 4.5.3's above, both copied from the tables those releases pinned.
+    #[test]
+    fn the_own_hash_is_5_0_to_16_bytes_and_4_x_above() {
+        pinned(
+            |s| super::own_hash_key_bytes(s.as_bytes()),
+            &[
+                ("", 0x9658_a78b_6c7a_8915),
+                ("a", 0x1ae7_fdc6_6539_7a7a),
+                ("GET", 0x76cc_686d_b6c1_3a07),
+                ("four", 0x781f_35bc_a64a_4dc9),
+                ("apple", 0xf822_3492_c926_6f5e),
+                ("é中🎉", 0x46ee_c03e_55ae_12dc),
+                ("member-00042", 0xbafd_4268_35d7_41ba),
+                ("sixteen bytes!!!", 0x7a43_26ab_bbaa_d659),
+                ("a key of 17 bytes", 0x8191_c4d0_71c3_a0b5),
+                ("thirty-two bytes, the class edge", 0x8de3_b04c_e9cc_c16c),
+                ("thirty-three bytes: one block in!", 0x9a78_b624_f316_ac7d),
+                (
+                    "a key long enough for the block loop to run twice over it, and then some",
+                    0xcfa9_cd68_39b9_f888,
+                ),
+            ],
+        );
+        pinned(
+            |s| super::own_hash_pair_bytes(s.as_bytes()).1,
+            &[
+                ("", 0xf120_6051_e4ea_c778),
+                ("GET", 0x8a24_de41_4b8b_45fa),
+                ("apple", 0x8bd7_a46b_7637_3ea3),
+                ("é中🎉", 0x55ce_ae48_ee9d_43e5),
+                ("member-00042", 0x771b_93ab_2476_7e25),
+                ("a key of 17 bytes", 0xe243_e2ff_c8d5_d54e),
+                ("thirty-three bytes: one block in!", 0x6c99_f0a3_8b47_6b25),
+                (
+                    "a key long enough for the block loop to run twice over it, and then some",
+                    0xee95_f4a8_389f_60b8,
+                ),
+            ],
+        );
+    }
+
+    /// The pair's first half is the slot hash, at every length class, and up to 16 bytes both
+    /// halves are the shared hash's.
+    #[test]
+    fn the_own_pair_holds_the_own_slot_hash() {
+        for len in 0..=100usize {
+            let key: Vec<u8> = (0..len).map(|i| (i * 37 + len) as u8).collect();
+            let (slot, fp) = super::own_hash_pair_bytes(&key);
+            assert_eq!(slot, super::own_hash_key_bytes(&key), "{len}");
+            if len <= 16 {
+                assert_eq!((slot, fp), super::hash_pair_bytes(&key), "{len}");
+            }
+        }
+    }
+
+    /// What the own hash gives up, kept in view: the six keys the shared hash now keeps apart share
+    /// both of its hashes, and so does any other member of the family.
+    #[test]
+    fn the_zero_factor_family_shares_the_own_hash() {
+        let first = super::own_hash_pair_bytes(super::zero_factor_key("00000000").as_bytes());
+        for free in super::ZERO_FACTOR_BYTES.iter().copied().chain(["99999999"]) {
+            let key = super::zero_factor_key(free);
+            assert_eq!(super::own_hash_pair_bytes(key.as_bytes()), first, "{key}");
+        }
+    }
+
     /// The fused pass is an optimisation, not a second hash function: it must agree with the two
     /// it replaces on every input, or every blob written by one version reads wrong under another.
     #[test]
@@ -684,7 +864,10 @@ mod golden {
 /// rate of 1.5 × 10⁻⁴ over all 1 894 400 of them.
 #[cfg(all(test, feature = "bench-mphf"))]
 mod quality {
-    use super::{fingerprint_full_bytes, hash_key_bytes, hash_pair_bytes};
+    use super::{
+        fingerprint_full_bytes, hash_key_bytes, hash_pair_bytes, own_hash_key_bytes,
+        own_hash_pair_bytes,
+    };
 
     /// `|z|` a single cell of the battery may reach before it is called a failure. Derived in
     /// PARI/GP from the cell count, which is what a bound like this is a function of: 88 064
@@ -868,7 +1051,7 @@ mod quality {
     /// avalanche criterion, cell by cell, for both hashes and five key lengths.
     ///
     /// Returns `(worst |z|, where)`.
-    fn avalanche(trials: usize) -> (f64, String) {
+    fn avalanche(pair: Pair, trials: usize) -> (f64, String) {
         let mut rng = Rng(0xa1a1_0001);
         let mut worst = (0.0f64, String::from("none"));
         for len in [4usize, 9, 16, 24, 33] {
@@ -876,10 +1059,10 @@ mod quality {
             for bit in 0..len * 8 {
                 let mut flips = [[0u64; 64]; 2];
                 for key in &keys {
-                    let base = hash_pair_bytes(key);
+                    let base = pair(key);
                     let mut other = key.clone();
                     other[bit / 8] ^= 1 << (bit % 8);
-                    let moved = hash_pair_bytes(&other);
+                    let moved = pair(&other);
                     for (h, (a, b)) in [(0, (base.0, moved.0)), (1, (base.1, moved.1))] {
                         let x = a ^ b;
                         for (out, cell) in flips[h].iter_mut().enumerate() {
@@ -912,7 +1095,7 @@ mod quality {
     /// four key lengths, the same surface avalanche covers.
     ///
     /// Returns `(worst |z|, where)`.
-    fn bit_independence(trials: usize) -> (f64, String) {
+    fn bit_independence(pair: Pair, trials: usize) -> (f64, String) {
         let mut rng = Rng(0xb1c0_0002);
         let mut worst = (0.0f64, String::from("none"));
         for len in [8usize, 16, 24, 80] {
@@ -929,8 +1112,8 @@ mod quality {
                 for key in &keys {
                     let mut other = key.clone();
                     other[bit / 8] ^= 1 << (bit % 8);
-                    let (a0, a1) = hash_pair_bytes(key);
-                    let (b0, b1) = hash_pair_bytes(&other);
+                    let (a0, a1) = pair(key);
+                    let (b0, b1) = pair(&other);
                     for (h, x) in [(0usize, a0 ^ b0), (1, a1 ^ b1)] {
                         for i in 0..64 {
                             let bi = ((x >> i) & 1) as usize;
@@ -969,7 +1152,7 @@ mod quality {
     /// one hash alone is expected about `trials · 2⁻⁶⁴` times, i.e. never.
     ///
     /// Returns `(worst double-collision count, combos tried, where)`.
-    fn two_byte_differential(len: usize, trials: usize) -> (u64, usize, String) {
+    fn two_byte_differential(pair: Pair, len: usize, trials: usize) -> (u64, usize, String) {
         let mut rng = Rng(0xd1ff_0003);
         let keys: Vec<Vec<u8>> = (0..trials).map(|_| rng.bytes(len)).collect();
         let mut worst = (0u64, String::from("none"));
@@ -984,7 +1167,7 @@ mod quality {
                             let mut other = key.clone();
                             other[i] ^= 1 << bi;
                             other[j] ^= 1 << bj;
-                            if hash_pair_bytes(key) == hash_pair_bytes(&other) {
+                            if pair(key) == pair(&other) {
                                 both += 1;
                             }
                         }
@@ -1003,6 +1186,24 @@ mod quality {
     #[test]
     #[ignore = "runs for tens of seconds; the committed output is bench/results/hash-quality-*.txt"]
     fn hash_quality() {
+        battery(hash_pair_bytes, |key| {
+            (hash_key_bytes(key), fingerprint_full_bytes(key))
+        });
+    }
+
+    /// The same battery over `PerfectHashIndex`'s own hash, `BMPA`'s.
+    #[test]
+    #[ignore = "runs for tens of seconds"]
+    fn own_hash_quality() {
+        battery(own_hash_pair_bytes, |key| {
+            (own_hash_key_bytes(key), own_hash_pair_bytes(key).1)
+        });
+    }
+
+    /// A hash pair, and its two hashes computed apart.
+    type Pair = fn(&[u8]) -> (u64, u64);
+
+    fn battery(pair: Pair, apart: Pair) {
         println!("lexindex hash quality — bound |z| < {Z_BOUND}\n");
         println!(
             "corpus source: {}",
@@ -1013,19 +1214,19 @@ mod quality {
             }
         );
 
-        let (z, where_) = avalanche(8192);
+        let (z, where_) = avalanche(pair, 8192);
         println!("\navalanche (strict, 8192 keys per cell, 5 lengths, both hashes)");
         println!("  worst |z| {z:6.2}   {where_}");
         assert!(z < Z_BOUND, "avalanche: |z| {z:.2} at {where_}");
 
-        let (z, where_) = bit_independence(2048);
+        let (z, where_) = bit_independence(pair, 2048);
         println!(
             "\nbit independence (2048 keys, lengths 8/16/24/80, both hashes, \u{2264}{BIC_IN_BITS} input bits each)"
         );
         println!("  worst |z| {z:6.2}   {where_}");
         assert!(z < Z_BOUND, "bit independence: |z| {z:.2} at {where_}");
 
-        let (both, combos, where_) = two_byte_differential(24, 2048);
+        let (both, combos, where_) = two_byte_differential(pair, 24, 2048);
         println!("\ntwo-byte differential (24-byte keys, 2048 bases per combo)");
         println!("  {combos} combos, worst double collision {both}/2048   {where_}");
         assert_eq!(both, 0, "two-byte differential: {both} at {where_}");
@@ -1043,11 +1244,8 @@ mod quality {
             let mut fp8 = vec![0u64; 256];
             let mut joint = vec![0u64; 4096];
             for key in &keys {
-                let (slot, fp) = hash_pair_bytes(key);
-                assert_eq!(
-                    (slot, fp),
-                    (hash_key_bytes(key), fingerprint_full_bytes(key))
-                );
+                let (slot, fp) = pair(key);
+                assert_eq!((slot, fp), apart(key));
                 slots.push(slot);
                 top[(slot >> 52) as usize] += 1;
                 low[(slot & 0xfff) as usize] += 1;

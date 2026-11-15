@@ -557,6 +557,128 @@ mod mph {
             check_merged(name, &perfect);
         }
     }
+
+    /// The golden keys and 64 keys of 104 bytes that share all 128 bits of the own hash — the
+    /// zero-factor family `src/hash.rs` pins — so the side table holds one run of 63 beside the
+    /// slot of its least key, which a lookup bisects.
+    fn run_keys() -> Vec<String> {
+        let mut keys = keys();
+        keys.extend((0..64).map(|i| {
+            format!(
+                "https://00089066.example.com/abcHtUToJGz{i:08}\
+                 /and/fifty-six/more/bytes/of/an/ordinary/looking/path/xy"
+            )
+        }));
+        keys
+    }
+
+    const SORTED: lexindex::PerfectHashOptions = lexindex::PerfectHashOptions::new()
+        .with_sorted_ids(true)
+        .with_hash(lexindex::HashRevision::Own);
+
+    /// A golden blob's file, its keys and the options it was built with.
+    type Pinned = (
+        &'static str,
+        fn() -> Vec<String>,
+        lexindex::PerfectHashOptions,
+    );
+
+    /// `BMPA`, each with what it pins: sorted ids in a blocked arena and in a merged one with
+    /// fingerprints, sorted ids under the shared hash, the own hash with slot ids, and a run.
+    const REVISION: [Pinned; 5] = [
+        ("golden-5.2.0-perfect-ranked.bmp", keys, SORTED),
+        (
+            "golden-5.2.0-perfect-ranked-merged-fp.bmp",
+            merged_keys,
+            SORTED.with_fingerprints(true),
+        ),
+        (
+            "golden-5.2.0-perfect-ranked-shared.bmp",
+            keys,
+            SORTED.with_hash(lexindex::HashRevision::Shared),
+        ),
+        (
+            "golden-5.2.0-perfect-own.bmp",
+            keys,
+            lexindex::PerfectHashOptions::new().with_hash(lexindex::HashRevision::Own),
+        ),
+        (
+            "golden-5.2.0-perfect-run.bmp",
+            run_keys,
+            SORTED.with_key_lookup(false),
+        ),
+    ];
+
+    fn check_revision(
+        name: &str,
+        keys: &[String],
+        options: lexindex::PerfectHashOptions,
+        perfect: &lexindex::PerfectHashIndex,
+    ) {
+        let mut sorted: Vec<&str> = keys.iter().map(String::as_str).collect();
+        sorted.sort_unstable();
+        assert_eq!(perfect.len(), sorted.len(), "{name}");
+        let reported = if options.sorted_ids {
+            options
+        } else {
+            options.with_key_lookup(true)
+        };
+        assert_eq!(perfect.options(), reported, "{name}");
+        for (rank, key) in sorted.iter().enumerate() {
+            let id = perfect.id(key).unwrap_or_else(|| panic!("{name}: {key:?}"));
+            if options.sorted_ids {
+                assert_eq!(id as usize, rank, "{name}: {key:?}");
+            }
+            let back = (!options.sorted_ids || options.key_lookup).then_some(*key);
+            assert_eq!(perfect.key(id), back, "{name}");
+        }
+        for key in super::non_members() {
+            assert_eq!(perfect.id(&key), None, "{name}: {key:?}");
+        }
+    }
+
+    /// 5.2's revision pinned by its bytes, as the 5.0 set above is, and read back every way it
+    /// loads: the run's order, the rank width and the rank → slot table are format, and a change
+    /// to any shows up here before it reaches a reader. The test Miri runs on s390x and i686,
+    /// where the blob is big-endian or 32-bit and the build is the same bytes.
+    ///
+    /// Regenerating them, if the format is deliberately changed: write the fresh builds below to
+    /// these paths.
+    #[test]
+    fn the_revision_blobs_are_byte_identical_to_a_fresh_build_and_answer_every_key() {
+        for (name, keys, options) in REVISION {
+            let keys = keys();
+            let fresh = lexindex::PerfectHashIndex::build_with_options(&keys, options)
+                .unwrap()
+                .to_bytes()
+                .unwrap();
+            let path = data(name);
+            let stored = std::fs::read(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(&stored[..4], b"BMPA", "{name}");
+            assert!(
+                stored == fresh,
+                "{name} changed; regenerate {}",
+                path.display()
+            );
+            let loaded = lexindex::PerfectHashIndex::from_bytes(&stored).unwrap();
+            check_revision(name, &keys, options, &loaded);
+        }
+    }
+
+    /// The revision blobs read from disk, whole and mapped.
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn the_revision_blobs_load_from_disk_and_zero_copy() {
+        for (name, keys, options) in REVISION {
+            let keys = keys();
+            let loaded = lexindex::PerfectHashIndex::load(data(name)).unwrap();
+            check_revision(name, &keys, options, &loaded);
+            // SAFETY: a committed blob, and nothing in this process writes to it while mapped.
+            let mapped = unsafe { lexindex::PerfectHashIndex::load_mmap(data(name)) }
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            check_revision(name, &keys, options, &mapped);
+        }
+    }
 }
 
 /// The fuzz targets in `fuzz/` are seeded from these same files, and a target that rejected every
@@ -585,6 +707,24 @@ fn the_fuzz_shims_accept_a_real_blob() {
     assert!(!lexindex::fuzzing::parse_compact_frame(&perfect, true));
     assert!(!lexindex::fuzzing::parse_perfect_frame(&compact, true));
     assert!(lexindex::fuzzing::inspect(&compact) && lexindex::fuzzing::inspect(&perfect));
+    // 5.2's revision seeds the same target, which loads and queries what parses.
+    for name in [
+        "golden-5.0.0-perfect.bmp",
+        "golden-5.2.0-perfect-ranked.bmp",
+        "golden-5.2.0-perfect-ranked-merged-fp.bmp",
+        "golden-5.2.0-perfect-ranked-shared.bmp",
+        "golden-5.2.0-perfect-own.bmp",
+        "golden-5.2.0-perfect-run.bmp",
+    ] {
+        let blob = std::fs::read(data(name)).unwrap();
+        for verify in [false, true] {
+            assert!(
+                lexindex::fuzzing::parse_perfect_frame(&blob, verify),
+                "{name}"
+            );
+        }
+        assert!(lexindex::fuzzing::load_perfect(&blob), "{name}");
+    }
 
     // The 1.0 and 1.1 pairs stopped being seeds when 2.0 replaced the key hash: refused at the
     // magic, one branch in, like the 0.9.1 blob below.

@@ -1,7 +1,8 @@
 //! `PerfectHashIndex`'s framing parser must survive any bytes at all.
 //!
 //! Same contract as `parse_compact`, over a wider surface: this one also validates a string arena —
-//! an offset table whose ends must span its data — and the three blob versions still accepted.
+//! an offset table whose ends must span its data — and both revisions still accepted. A `BMPA`
+//! blob's ranks are bounded where they are read, so it then loads what parsed and queries it.
 
 #![no_main]
 
@@ -14,4 +15,5 @@ fuzz_target!(|data: &[u8]| {
     // load's payload checksum, which the memory-mapped path skips.
     let _ = lexindex::fuzzing::parse_perfect_frame(data, false);
     let _ = lexindex::fuzzing::parse_perfect_frame(data, true);
+    let _ = lexindex::fuzzing::load_perfect(data);
 });

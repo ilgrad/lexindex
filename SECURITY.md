@@ -72,7 +72,12 @@ the loader for blobs you produced yourself.
 The guarantee is **soundness, not correctness**. A blob crafted by someone else can answer *wrong*
 ids for keys it does not hold. It cannot answer ids outside `[0, n)`, allocate from a number it
 merely claims, or index past a section. If you serve queries against a blob supplied by an untrusted
-party, treat its answers as untrusted; the process is safe either way.
+party, treat its answers as untrusted; the process is safe either way. A `BMPA` blob with sorted ids
+holds that line where its ranks are read, not at load: a rank at or past `n` is no answer, and an
+id → slot table entry reaches a key only through the arena's own check that the slot is below `n`.
+Checking either at load would read every rank and every entry, which `load_mmap` exists not to do,
+so a crafted blob can repeat or skip ranks — one id for two keys, one key for two ids — and nothing
+more.
 
 **The `load_mmap` family are the `unsafe fn`s, and their obligation is about the file, not the
 bytes.** The index borrows the mapped pages, so another process writing that file while it is mapped
@@ -105,35 +110,40 @@ a birthday search found two 16-byte keys equal in both in ~2^32 steps, minutes o
 of 97 bytes or more took a few dozen tries, so an index built under 4.x from a stranger's keys keeps
 that exposure until it is rebuilt. `CompactHashIndex` and `ClosedHashIndex` give such keys one id;
 `HashedDictIndex` refuses to build over them; `PerfectHashIndex` and the ordered indexes are not
-affected. lexindex
+affected. A `PerfectHashIndex` built on its own hash (`HashRevision::Own`, a `BMPA` blob) takes
+4.x's products above 16 bytes, so a stranger can give any number of keys of 97 bytes or more all
+128 bits of it: they become one run sorted by key, which the build sorts once and a lookup bisects
+in at most ⌈log₂ run⌉ + 1 compares, and every key still gets its own id. lexindex
 is not a HashDoS defence and must not be used as one. If a third party chooses your keys, build a
 `PerfectHashIndex` or an ordered index over them; if lookup latency is a resource you are
 protecting, put a keyed hash in front.
 
 **`unsafe` is mapping, page allocation, reads whose bound is an invariant rather than a check,
 and a call into code built for an instruction the CPU was checked for.** The library contains
-twenty-three `unsafe fn`s. Twelve carry an obligation a caller outside the crate has to meet:
+twenty-four `unsafe fn`s. Twelve carry an obligation a caller outside the crate has to meet:
 `load_mmap` and `load_mmap_verified` on the five indexes that have anything
 to map (`ClosedHashIndex` is the perfect hash and nothing else), `load_mmap_untrusted` on
-`StringIndex` and `load_mmap` on `DoubleArrayIndex`. The other eleven are internal and their caller
-is this crate — `hash::r4` and `hash::r8`, the key hash's unchecked loads; `room::commit`, which
+`StringIndex` and `load_mmap` on `DoubleArrayIndex`. The other twelve are internal and their caller
+is this crate — `hash::r4` and `hash::r8`, the key hashes' unchecked loads; `room::commit`, which
 extends a `Vec` over bytes just written into its spare capacity; `Pages::assume_init`; the double
 array's `decode` and `slot`, a character of a `&str` and a slot read unchecked; the string arena's
-`merged_entry` and `table_at`, an entry and a block read unchecked for a slot below the count; and three builds
+`merged_entry`, `merged_ranked` and `table_at`, an entry, an entry with its rank and a block read
+unchecked for a slot below the count; and three builds
 for an instruction the x86-64 baseline lacks, whose one obligation is that the CPU has it — the
 perfect hash's `Remap::get_popcnt`, its remap lookup with `popcnt`, and the double array's
 `place_avx2` and `slots_malformed_avx2`, its build's placement and its load's slot check with AVX2.
-There are seventy-nine `unsafe` blocks:
+There are ninety-one `unsafe` blocks:
 thirteen memory maps, counting the writable one `build_to_file` uses on
 a temporary file it created itself; seven in the huge-page allocator; eight that write into a `Vec`'s
-spare capacity and then extend it; five unchecked loads inside the key hash, where the index is in bounds by the length
+spare capacity and then extend it; eight unchecked loads inside the key hashes, where the index is in bounds by the length
 class that chose the load; four in `SharedBytes`, two of them cache prefetches; eleven
 `get_unchecked` or `assume_init` reads across the perfect hash, the dictionary's stair and the
 phrase trie a `BDX3` build walks — four of them in the perfect hash's remap, past a check that the
-entry is below its length, on tables whose lengths and samples the loader has checked; twelve in
+entry is below its length, on tables whose lengths and samples the loader has checked; twenty-one in
 the string arena a perfect-hash lookup compares against, for a slot below the count, whose block,
-fingerprint or entry lies in a prefix the load measured against the blob and whose key's bytes are held to the
-data's length first; one `str::from_utf8_unchecked` over a key the arena holds, once every byte
+fingerprint or entry lies in a prefix the load measured against the blob and whose key's bytes —
+and the rank bytes before them, in a `BMPA` arena with sorted ids — are held to the data's length
+first; one `str::from_utf8_unchecked` over a key the arena holds, once every byte
 of it has been read below 0x80; one
 `String::from_utf8_unchecked` over what the character
 code of a `BDX4` blob decodes, which is whole characters out of a table built from `char`s
@@ -161,8 +171,8 @@ writing memory the C caller vouched for in the function's `# Safety` line — th
 verbatim — after a null check on every function that has a status to report one in.
 `unsafe_op_in_unsafe_fn` is denied, so every one names its own justification. Miri and
 AddressSanitizer run weekly over the byte-range code and the C ABI, Miri also on a 32-bit
-target, and libFuzzer daily over the eight parsers a target can hold to a return value: `BCH9`,
-`BMP9`, `BCL3`, `BDX3`, `BDX4`, `BDX5`, `BHD2` and `BDA1` — loaded and then queried, since a dictionary's
+target, and libFuzzer daily over the nine parsers a target can hold to a return value: `BCH9`,
+`BMP9`, `BMPA`, `BCL3`, `BDX3`, `BDX4`, `BDX5`, `BHD2` and `BDA1` — loaded and then queried, since a dictionary's
 block data is bounds-checked and a sidecar's rank clamped on the read rather than at load — `OVL2`/`OVL1`, and
 the standalone `MPH3`/`MPH2`/`MPH1` from inside, each run
 starting from the
