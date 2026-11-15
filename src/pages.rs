@@ -27,9 +27,13 @@ pub(crate) const HUGE: usize = 1 << 21;
 /// Implement only for types every bit of which may be zero: integers and arrays of them.
 pub(crate) unsafe trait Zeroed: Copy {}
 
+// SAFETY: every bit pattern of an unsigned integer is a value, all zeros among them.
 unsafe impl Zeroed for u8 {}
+// SAFETY: as for `u8`.
 unsafe impl Zeroed for u16 {}
+// SAFETY: as for `u8`.
 unsafe impl Zeroed for u32 {}
+// SAFETY: as for `u8`.
 unsafe impl Zeroed for u64 {}
 
 /// A fixed-length table of `T`, on huge pages when it is long enough and the kernel offers them.

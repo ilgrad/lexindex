@@ -46,6 +46,7 @@ pub(crate) struct SharedBytes {
 // SAFETY: the bytes behind `ptr` are `src`'s — an immutable heap buffer or a read-only map, both
 // `Send + Sync` — and are only ever read through the pointer.
 unsafe impl Send for SharedBytes {}
+// SAFETY: as for `Send`: shared references only ever read the bytes, which nothing writes.
 unsafe impl Sync for SharedBytes {}
 
 impl SharedBytes {

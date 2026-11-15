@@ -159,7 +159,9 @@ one write of ids over a writable buffer the caller passed, past a check that the
 `unsafe fn`s that read those pointers, and twenty-two `unsafe` blocks under them, each reading or
 writing memory the C caller vouched for in the function's `# Safety` line — the header carries it
 verbatim — after a null check on every function that has a status to report one in.
-`unsafe_op_in_unsafe_fn` is denied, so every one names its own justification. Miri and
+`unsafe_op_in_unsafe_fn` is denied, so every one names its own justification, and so is clippy's
+`undocumented_unsafe_blocks`, so each block and `unsafe impl` carries it in a `SAFETY` comment; a
+test recounts every number in this paragraph from the source. Miri and
 AddressSanitizer run weekly over the byte-range code and the C ABI, Miri also on a 32-bit
 target, and libFuzzer daily over the eight parsers a target can hold to a return value: `BCH9`,
 `BMP9`, `BCL3`, `BDX3`, `BDX4`, `BDX5`, `BHD2` and `BDA1` — loaded and then queried, since a dictionary's

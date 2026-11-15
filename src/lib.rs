@@ -69,6 +69,9 @@
 // Edition 2024 already warns; deny so an `unsafe` operation inside an `unsafe fn` must name its
 // own justification in an `unsafe {}` block rather than ride on the signature.
 #![deny(unsafe_op_in_unsafe_fn)]
+// And each `unsafe` block or impl names it in a `// SAFETY:` comment directly above. The crate's
+// own tests are left out: their `unsafe` exercises the library's, and SECURITY.md does not count it.
+#![cfg_attr(not(test), deny(clippy::undocumented_unsafe_blocks))]
 // Feature badges on docs.rs. `doc_cfg` is nightly-only and docs.rs builds on nightly with the
 // `--cfg docsrs` its metadata in `Cargo.toml` asks for; no other build ever sees the cfg, so the
 // attribute costs a stable compiler nothing.
