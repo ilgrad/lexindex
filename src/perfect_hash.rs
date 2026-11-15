@@ -267,18 +267,21 @@ impl PerfectHashOptions {
 /// What `id` does, picked once at load from the blob's flags and its arena: the hash it computes,
 /// whether the slot it lands on is the id or holds it, and whether a fingerprint gates the compare.
 /// All three in one byte, so that `id` picks its path with one jump: a test for each was two
-/// instructions a lookup more.
+/// instructions a lookup more. The discriminant spells them as bits, own hash 1, ranked 2,
+/// fingerprints 4, so that `key` tests one: a `matches!` of the four ranked kinds compiled to six
+/// instructions.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
 enum Lookup {
     /// `BMP9`'s, as `SharedFp` is.
-    Shared,
-    Own,
-    SharedRanked,
-    OwnRanked,
-    SharedFp,
-    OwnFp,
-    SharedRankedFp,
-    OwnRankedFp,
+    Shared = 0,
+    Own = 1,
+    SharedRanked = 2,
+    OwnRanked = 3,
+    SharedFp = 4,
+    OwnFp = 5,
+    SharedRankedFp = 6,
+    OwnRankedFp = 7,
 }
 
 impl Lookup {
@@ -304,10 +307,7 @@ impl Lookup {
     }
 
     fn ranked(self) -> bool {
-        matches!(
-            self,
-            Self::SharedRanked | Self::OwnRanked | Self::SharedRankedFp | Self::OwnRankedFp
-        )
+        self as u8 & 2 != 0
     }
 
     /// Whether the blob is `BMP9`'s.
@@ -1195,13 +1195,16 @@ impl PerfectHashIndex {
     /// Key for `id`, or `None` if out of range — and under sorted ids built without
     /// [`key_lookup`](PerfectHashOptions::key_lookup), for every id.
     pub fn key(&self, id: u32) -> Option<&str> {
-        if self.lookup.ranked() {
+        // One `str_at` behind both arms: with a copy in each, the ranked arm's validated the key
+        // in a loop that kept its bounds checks, 33 instructions more on a million UUIDs.
+        let span = if self.lookup.ranked() {
             let table = self.inverse.as_ref()?;
-            return self
-                .arena
-                .get(slot_of_rank(table.as_ref(), self.n, id as usize)?);
-        }
-        self.arena.get(id as usize)
+            self.arena
+                .span_in::<true>(slot_of_rank(table.as_ref(), self.n, id as usize)?)
+        } else {
+            self.arena.span_in::<false>(id as usize)
+        }?;
+        self.arena.str_at(span)
     }
 
     /// Serialised header + owned sections (the arena is borrowed separately): shared by

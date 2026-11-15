@@ -547,8 +547,16 @@ impl StringArena {
     }
 
     /// The string at index `i`, or `None` if out of range. Borrows the shared source — zero-copy.
+    #[cfg(any(test, feature = "fuzzing"))]
     pub(crate) fn get(&self, i: usize) -> Option<&str> {
         self.str_at(self.span(i)?)
+    }
+
+    /// [`span`](Self::span) for a caller that knows the arena is ranked as `R` says, so that the
+    /// span of an unranked one is read without the rank arithmetic.
+    #[inline(always)]
+    pub(crate) fn span_in<const R: bool>(&self, i: usize) -> Option<(usize, usize)> {
+        Some(self.entry_in::<R>(i, None)?.0)
     }
 
     /// [`get`](Self::get) for a caller that knows the key's fingerprint: under a layout that
@@ -609,7 +617,7 @@ impl StringArena {
             // SAFETY: `merged_entry` holds a span to the data, and the data is in the blob.
             return hi - lo == key.len() && unsafe { bytes.get_unchecked(lo..hi) } == key;
         } else {
-            let span = self.entry(i, want).map(|e| e.0);
+            let span = self.entry_in::<false>(i, want).map(|e| e.0);
             return span.and_then(|span| self.bytes_at(span)) == Some(key);
         };
         let Some(((lo, hi), _)) = entry else {
@@ -701,7 +709,7 @@ impl StringArena {
             self.u8_spans::<1>(slots, fps, ahead)
         } else {
             let prefetch = |s| self.prefetch_offsets(s);
-            let entry = |i, want| self.entry(i, want).map(|e| e.0);
+            let entry = |i, want| self.entry_in::<false>(i, want).map(|e| e.0);
             if fps.is_empty() {
                 self.spans_with::<0>(slots, fps, ahead, prefetch, entry)
             } else {
@@ -843,6 +851,17 @@ impl StringArena {
     /// decided before its offsets are read — see [`entry_of`].
     #[inline(always)]
     fn entry(&self, i: usize, want: Option<u8>) -> Option<((usize, usize), u8)> {
+        if self.ranked {
+            self.entry_in::<true>(i, want)
+        } else {
+            self.entry_in::<false>(i, want)
+        }
+    }
+
+    /// [`entry`](Self::entry) of an arena that is ranked as `R` says.
+    #[inline(always)]
+    fn entry_in<const R: bool>(&self, i: usize, want: Option<u8>) -> Option<((usize, usize), u8)> {
+        debug_assert_eq!(R, self.ranked);
         if i >= self.n {
             return None;
         }
@@ -851,7 +870,7 @@ impl StringArena {
             // SAFETY: `i < n`, just checked, the layout is merged, `F` follows the tag's `FP` bit,
             // and `bytes` is the arena's blob.
             return unsafe {
-                match (self.tag & FP != 0, self.ranked) {
+                match (self.tag & FP != 0, R) {
                     (true, false) => self.merged_entry::<1>(bytes, i, want),
                     (false, false) => self.merged_entry::<0>(bytes, i, want),
                     (true, true) => self.merged_ranked::<1>(bytes, i, want).map(|e| (e.0, e.1)),
@@ -859,12 +878,12 @@ impl StringArena {
                 }
             };
         }
-        self.blocked_entry(bytes, i, want)
+        self.blocked_entry::<R>(bytes, i, want)
     }
 
-    /// [`entry`](Self::entry) under every layout but the merged one.
+    /// [`entry_in`](Self::entry_in) under every layout but the merged one.
     #[inline(always)]
-    fn blocked_entry(
+    fn blocked_entry<const R: bool>(
         &self,
         bytes: &[u8],
         i: usize,
@@ -875,8 +894,12 @@ impl StringArena {
         if hi > self.keys_len {
             return None;
         }
-        // Behind the rank bytes of slots `0..=i`: none when unranked.
-        let at = self.rank_base + self.rank_w * i;
+        // Behind the rank bytes of slots `0..=i`.
+        let at = if R {
+            self.rank_base + self.rank_w * i
+        } else {
+            self.data_start
+        };
         Some(((at + lo, at + hi), fp))
     }
 
@@ -1034,7 +1057,7 @@ impl StringArena {
             // SAFETY: `merged_ranked` holds a span to the data, and the data is in the blob.
             return (unsafe { bytes.get_unchecked(lo..hi) } == key).then_some(rank as u32);
         } else {
-            let span = self.entry(i, want)?.0;
+            let span = self.entry_in::<true>(i, want)?.0;
             return (self.bytes_at(span)? == key).then(|| self.rank_at(i))?;
         };
         let ((lo, hi), _) = entry?;
@@ -1081,7 +1104,7 @@ impl StringArena {
             .2;
             return u32::try_from(rank).ok().filter(|&r| (r as usize) < self.n);
         }
-        self.rank_before(self.span(i)?.0)
+        self.rank_before(self.entry_in::<true>(i, None)?.0.0)
     }
 
     /// The rank stored in the `rank_w` bytes before position `at`, the start of a key.
@@ -1106,7 +1129,7 @@ impl StringArena {
                 self.prefetch_offsets(s);
             }
         };
-        let entry = |i, want| self.entry(i, want).map(|e| e.0);
+        let entry = |i, want| self.entry_in::<true>(i, want).map(|e| e.0);
         if fps.is_empty() {
             self.spans_with::<0>(slots, fps, ahead, prefetch, entry)
         } else {
