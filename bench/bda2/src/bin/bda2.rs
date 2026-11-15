@@ -3,7 +3,10 @@
 //!     bda2 check <keys.txt>                  every key's rank and seven strangers a key, against
 //!                                            binary search over the sorted keys, three variants
 //!     bda2 count <keys.txt> [stream|real] [L3 MiB]   sizes and the cold pass's simulated loads
-//!     bda2 perf  <keys.txt> <bda2|bda2s7|bda2b|da>   one cold pass between `perf stat --control
+//!     bda2 fuse  <keys.txt> <l|b><k> [stream|real] [L3 MiB]   DA-F: check, then count, (c)
+//!                                            8B inline4 with chains of up to k labels (`l`) or
+//!                                            k ≤ 4 bytes (`b`) folded
+//!     bda2 perf  <keys.txt> <bda2|bda2s7|bda2b|da|bda2l<k>|bda2b<k>>   one cold pass between `perf stat --control
 //!                                            fd:10,11` enable/disable, queries as frontier_lex
 //!
 //! Keys are read as `frontier_lex` reads them: lines, empty ones dropped, sorted, deduplicated.
@@ -64,7 +67,15 @@ fn strangers(keys: &[String], i: usize, out: &mut Vec<String>) {
 }
 
 fn check_one<const S: usize>(keys: &[String], inline_max: usize, name: &str) {
-    let d = match Bda2::<S>::build(keys, inline_max) {
+    check_built(Bda2::<S>::build(keys, inline_max), keys, name);
+}
+
+fn check_built<const S: usize, const F: u8>(
+    built: Result<Bda2<S, F>, bda2::BuildError>,
+    keys: &[String],
+    name: &str,
+) {
+    let d = match built {
         Ok(d) => d,
         Err(e) => {
             println!("{name}\trefused\t{e:?}");
@@ -106,7 +117,17 @@ fn count_one<const S: usize>(
     queries: Queries,
     l3: usize,
 ) {
-    let d = match Bda2::<S>::build(keys, inline_max) {
+    count_built(Bda2::<S>::build(keys, inline_max), keys, name, queries, l3);
+}
+
+fn count_built<const S: usize, const F: u8>(
+    built: Result<Bda2<S, F>, bda2::BuildError>,
+    keys: &[String],
+    name: &str,
+    queries: Queries,
+    l3: usize,
+) {
+    let d = match built {
         Ok(d) => d,
         Err(e) => {
             println!("{name}\trefused\t{e:?}");
@@ -173,6 +194,40 @@ fn count(path: &str, queries: Queries, l3_mib: usize) {
     count_one::<8>(&keys, 0, &format!("{s}\t(b) 8B inline0\t{q}"), queries, l3);
 }
 
+/// DA-F: the fused build checked as `check` checks, then counted beside (c).
+fn fuse(path: &str, form: &str, queries: Queries, l3_mib: usize) {
+    let k: usize = form[1..].parse().expect("l<k> or b<k>");
+    match &form[..1] {
+        "l" => fuse_as::<1>(path, k, queries, l3_mib),
+        "b" => fuse_as::<2>(path, k, queries, l3_mib),
+        other => panic!("a fused form is l or b, not {other}"),
+    }
+}
+
+fn fuse_as<const F: u8>(path: &str, k: usize, queries: Queries, l3_mib: usize) {
+    let form = if F == 1 { "L" } else { "B" };
+    let keys = read_keys(path);
+    let s = stem(path);
+    let q = match queries {
+        Queries::Stream => "stream",
+        Queries::Real => "real",
+    };
+    let l3 = l3_mib << 20;
+    check_built(
+        Bda2::<8, F>::build_fused(&keys, 4, k),
+        &keys,
+        &format!("{s}\t(c)+F{form}{k}"),
+    );
+    count_one::<8>(&keys, 4, &format!("{s}\t(c) 8B inline4\t{q}"), queries, l3);
+    count_built(
+        Bda2::<8, F>::build_fused(&keys, 4, k),
+        &keys,
+        &format!("{s}\t(c)+F{form}{k} 8B inline4\t{q}"),
+        queries,
+        l3,
+    );
+}
+
 /// `perf stat -D -1 --control fd:10,11`: enable or disable the counters, and wait for the ack.
 fn counters(on: bool) {
     let Ok(mut ctl) = std::fs::OpenOptions::new()
@@ -206,7 +261,25 @@ fn perf(path: &str, kind: &str) {
             let d = lexindex::DoubleArrayIndex::build(&keys).expect("build");
             perf_pass(&keys, kind, |k| d.id(k).unwrap_or(u64::MAX));
         }
-        other => panic!("unknown kind {other}"),
+        other => {
+            let (form, k) = other
+                .strip_prefix("bda2")
+                .filter(|r| r.len() > 1)
+                .map(|r| r.split_at(1))
+                .unwrap_or_else(|| panic!("unknown kind {other}"));
+            let k: usize = k.parse().unwrap_or_else(|_| panic!("unknown kind {other}"));
+            match form {
+                "l" => {
+                    let d = Bda2::<8, 1>::build_fused(&keys, 4, k).expect("build");
+                    perf_pass(&keys, kind, |k| d.id(k).map_or(u64::MAX, u64::from));
+                }
+                "b" => {
+                    let d = Bda2::<8, 2>::build_fused(&keys, 4, k).expect("build");
+                    perf_pass(&keys, kind, |k| d.id(k).map_or(u64::MAX, u64::from));
+                }
+                _ => panic!("unknown kind {other}"),
+            }
+        }
     }
 }
 
@@ -257,6 +330,16 @@ fn main() {
             count(path, q, l3);
         }
         (Some("perf"), Some(path)) => perf(path, a.get(3).expect("a kind")),
+        (Some("fuse"), Some(path)) => {
+            let k = a.get(3).expect("l<k> or b<k>");
+            let q = match a.get(4).map(String::as_str) {
+                None | Some("real") => Queries::Real,
+                Some("stream") => Queries::Stream,
+                Some(other) => panic!("queries are stream or real, not {other}"),
+            };
+            let l3 = a.get(5).map_or(16, |s| s.parse().expect("L3 MiB"));
+            fuse(path, k, q, l3);
+        }
         _ => {
             eprintln!(
                 "usage: bda2 check <keys.txt> | count <keys.txt> [stream|real] [L3 MiB] | perf <keys.txt> <kind>"

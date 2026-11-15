@@ -23,6 +23,22 @@ fn agrees<const S: usize>(keys: &[String], probes: &[String], inline_max: usize)
     }
 }
 
+fn agrees_fused<const F: u8>(
+    keys: &[String],
+    probes: &[String],
+    inline_max: usize,
+    fuse_max: usize,
+) {
+    let d = Bda2::<8, F>::build_fused(keys, inline_max, fuse_max).expect("build");
+    for (i, k) in keys.iter().enumerate() {
+        assert_eq!(d.id(k), Some(i as u32), "member {k:?}, fuse_max {fuse_max}");
+    }
+    for p in probes {
+        let want = keys.binary_search(p).ok().map(|r| r as u32);
+        assert_eq!(d.id(p), want, "probe {p:?}, fuse_max {fuse_max}");
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
@@ -49,5 +65,11 @@ proptest! {
         }
         agrees::<8>(&keys, &all, inline_max);
         agrees::<7>(&keys, &all, inline_max);
+        for fuse_max in [1, 2, 5] {
+            agrees_fused::<1>(&keys, &all, inline_max, fuse_max);
+        }
+        for fuse_max in [1, 2, 4] {
+            agrees_fused::<2>(&keys, &all, inline_max, fuse_max);
+        }
     }
 }

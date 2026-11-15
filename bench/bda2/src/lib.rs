@@ -24,6 +24,23 @@
 //! ```
 //!
 //! Bit 0 and the label sit together, so one masked compare tests "an inner slot of this label".
+//!
+//! **Fused unary edges** (DA-F, `F = true`, [`Bda2::build_fused`]): a non-WORD inner slot leaves its
+//! id field idle, so a chain of single-child, non-WORD inner nodes below it folds into it. The
+//! slot is still addressed by the chain's first label; its id field holds up to `fuse_max`
+//! following labels, low first and ended by a zero (no label is zero), which the step compares a
+//! character at a time; its base is the chain's last node's. The FUSED bit sits inside the check
+//! mask, so a fused slot fails an unfused step's compare and is read on that compare's cold side:
+//! a step that meets no fused slot runs the same instructions as without DA-F.
+//!
+//! `F = 1` stores the chain as labels; `F = 2` as its UTF-8 bytes, up to 4, compared at once as
+//! an inline leaf's are (no table read, no character loop):
+//!
+//! ```text
+//! inner  0 | label L | WORD | FUSED=0 | base B | id I     (FUSED only when built with `F > 0`)
+//! F = 1  0 | label L | 0    | 1       | base B | label L × up to fuse_max, then 0
+//! F = 2  0 | label L | 0    | 1       | base B | len-1 2 | bytes 8 × len, len ≤ fuse_max ≤ 4
+//! ```
 mod pages;
 mod placer;
 pub mod sim;
@@ -119,8 +136,8 @@ impl Trace for NoTrace {
     fn tail(&mut self, _: usize, _: usize) {}
 }
 
-/// The prototype with `S`-byte slots.
-pub struct Bda2<const S: usize> {
+/// The prototype with `S`-byte slots; `F` compiles in the fused-edge step.
+pub struct Bda2<const S: usize, const F: u8 = 0> {
     /// `[slots, S each, 8 bytes of padding, to 64][code table, 2 B each, to 64][tail, 8 padding]`.
     blob: HugeBytes,
     n_slots: usize,
@@ -143,6 +160,9 @@ pub struct Bda2<const S: usize> {
     off_shift: u32,
     off_mask: u64,
     inline_shift: u32,
+    // DA-F: the FUSED bit (0 without `F`), and a label's mask.
+    fused_bit: u64,
+    label_mask: u64,
     pub stats: Stats,
 }
 
@@ -274,7 +294,57 @@ fn merge_tails<'a>(
     out
 }
 
-impl<const S: usize> Bda2<S> {
+/// DA-F: `t` with every chain of single-child, non-WORD inner nodes under a non-WORD head folded
+/// into the head: up to `k` labels of `l` bits each, or, given each label's UTF-8 as `utf8[label]`,
+/// up to `k` bytes. Returns the new trie (breadth-first, as `Trie::build` numbers it) and each new
+/// node's count (labels or bytes) and packed chain; a new node's children are the children of its
+/// chain's last node.
+fn fuse(t: &Trie, k: usize, l: u32, utf8: Option<&[(u32, usize)]>) -> (Trie, Vec<u8>, Vec<u64>) {
+    let mut nt = Trie {
+        label: vec![0],
+        word: vec![NO_WORD],
+        first: Vec::new(),
+    };
+    let (mut end, mut count, mut packed) = (vec![0u32], vec![0u8], vec![0u64]);
+    let mut v = 0;
+    while v < nt.label.len() {
+        nt.first.push(nt.label.len() as u32);
+        for c in t.kids(end[v] as usize) {
+            let (mut e, mut m, mut lab) = (c, 0usize, 0u64);
+            while m < k && t.word[e] == NO_WORD && t.kids(e).len() == 1 {
+                let d = t.kids(e).start;
+                if t.kids(d).is_empty() || t.word[d] != NO_WORD {
+                    break;
+                }
+                match utf8 {
+                    None => {
+                        lab |= u64::from(t.label[d]) << (m as u32 * l);
+                        m += 1;
+                    }
+                    Some(u) => {
+                        let (bytes, w) = u[usize::from(t.label[d])];
+                        if m + w > k {
+                            break;
+                        }
+                        lab |= u64::from(bytes) << (8 * m);
+                        m += w;
+                    }
+                }
+                e = d;
+            }
+            nt.label.push(t.label[c]);
+            nt.word.push(t.word[c]);
+            end.push(e as u32);
+            count.push(m as u8);
+            packed.push(lab);
+        }
+        v += 1;
+    }
+    nt.first.push(nt.label.len() as u32);
+    (nt, count, packed)
+}
+
+impl<const S: usize, const F: u8> Bda2<S, F> {
     const SLOT_MASK: u64 = if S >= 8 {
         u64::MAX
     } else {
@@ -283,6 +353,18 @@ impl<const S: usize> Bda2<S> {
 
     /// `keys` strictly ascending in byte order; a key's id is its position. `inline_max` ≤ 4.
     pub fn build<K: AsRef<str>>(keys: &[K], inline_max: usize) -> Result<Self, BuildError> {
+        Self::build_fused(keys, inline_max, 0)
+    }
+
+    /// [`build`](Self::build) with chains of up to `fuse_max` single-child nodes folded into one
+    /// slot (DA-F); needs `F`.
+    pub fn build_fused<K: AsRef<str>>(
+        keys: &[K],
+        inline_max: usize,
+        fuse_max: usize,
+    ) -> Result<Self, BuildError> {
+        assert!(F != 0 || fuse_max == 0, "fused slots need the fused step");
+        assert!(F != 2 || fuse_max <= 4, "a byte chain is 4 bytes at most");
         assert!(S == 7 || S == 8, "slots are 7 or 8 bytes");
         assert!(inline_max <= 4, "a leaf holds at most 4 suffix bytes");
         let n = keys.len();
@@ -378,6 +460,24 @@ impl<const S: usize> Bda2<S> {
         drop(mp_end);
         let trie = Trie::build(&labels, &starts, first);
         drop((labels, starts));
+        let label_bits = bits(max_label);
+        let (trie, fused_count, fused_labels) = if fuse_max > 0 {
+            let utf8: Vec<(u32, usize)> = std::iter::once((0, 0))
+                .chain(alphabet.iter().map(|&(_, cp)| {
+                    let mut buf = [0u8; 4];
+                    let w = char::from_u32(cp)
+                        .expect("a character")
+                        .encode_utf8(&mut buf)
+                        .len();
+                    (u32::from_le_bytes(buf), w)
+                }))
+                .collect();
+            fuse(&trie, fuse_max, label_bits, (F == 2).then_some(&utf8[..]))
+        } else {
+            let nodes = trie.label.len();
+            (trie, vec![0u8; nodes], vec![0u64; nodes])
+        };
+        let max_fused = fused_count.iter().copied().max().unwrap_or(0) as u32;
         let nodes = trie.label.len();
         let base = if max_label == 0 {
             vec![0; nodes]
@@ -446,6 +546,16 @@ impl<const S: usize> Bda2<S> {
         if inline_leaves > 0 {
             need.push(("inline leaf", widths.inline_leaf_bits()));
         }
+        let fl = u32::from(fuse_max > 0);
+        if fl == 1 {
+            need.push(("inner with FUSED", widths.inner_bits() + 1));
+            let chain = if F == 2 {
+                2 + 8 * max_fused
+            } else {
+                max_fused * widths.label
+            };
+            need.push(("fused inner", 3 + widths.label + widths.base + chain));
+        }
         if let Some((what, b)) = need.iter().find(|&&(_, b)| b > room) {
             return Err(BuildError::Widths(format!(
                 "{what} slot needs {b} bits, {S}-byte slots hold {room} ({widths:?})"
@@ -458,7 +568,8 @@ impl<const S: usize> Bda2<S> {
         let tail_len = tail.len();
         let mut blob = HugeBytes::zeroed(tail_at + tail_len + 8);
         let l = widths.label;
-        let base_shift = 2 + l;
+        let fused_bit = u64::from(fl) << (2 + l);
+        let base_shift = 2 + l + fl;
         let inner_id_shift = base_shift + widths.base;
         let len_shift = 2 + widths.id;
         let off_shift = len_shift + 8;
@@ -480,6 +591,12 @@ impl<const S: usize> Bda2<S> {
                         let mut s = c << 1 | u64::from(base[k]) << base_shift;
                         if w != NO_WORD {
                             s |= 1 << (1 + l) | u64::from(w) << inner_id_shift;
+                        } else if fused_count[k] > 0 && F == 2 {
+                            s |= fused_bit
+                                | u64::from(fused_count[k] - 1) << inner_id_shift
+                                | fused_labels[k] << (inner_id_shift + 2);
+                        } else if fused_count[k] > 0 {
+                            s |= fused_bit | fused_labels[k] << inner_id_shift;
                         }
                         s
                     } else {
@@ -531,7 +648,7 @@ impl<const S: usize> Bda2<S> {
             supp: supp.into_boxed_slice(),
             empty,
             widths,
-            check_mask: mask(1 + l),
+            check_mask: mask(1 + l) | fused_bit,
             word_bit: 1 << (1 + l),
             base_shift,
             base_mask: mask(widths.base),
@@ -541,6 +658,8 @@ impl<const S: usize> Bda2<S> {
             off_shift,
             off_mask: mask(widths.offset),
             inline_shift,
+            fused_bit,
+            label_mask: mask(l),
             stats,
         };
         me.validate().map_err(BuildError::Widths)?;
@@ -567,6 +686,31 @@ impl<const S: usize> Bda2<S> {
                 }
                 if v & self.word_bit != 0 && (v >> self.inner_id_shift) & self.id_mask >= n {
                     return Err(format!("inner slot {s} has an id past n"));
+                }
+                if v & self.fused_bit != 0 && F == 2 {
+                    let len = ((v >> self.inner_id_shift) & 3) as usize + 1;
+                    let bytes = (v >> (self.inner_id_shift + 2)).to_le_bytes();
+                    // A matching probe moves past these bytes: they must end on a character.
+                    if v & self.word_bit != 0
+                        || bytes[len..].iter().any(|&y| y != 0)
+                        || std::str::from_utf8(&bytes[..len]).is_err()
+                    {
+                        return Err(format!("fused slot {s} is not WORD-free, whole UTF-8"));
+                    }
+                } else if v & self.fused_bit != 0 {
+                    let mut f = v >> self.inner_id_shift;
+                    let ok = v & self.word_bit == 0 && f != 0;
+                    while f & self.label_mask != 0 {
+                        if (f & self.label_mask) as usize > max_label {
+                            return Err(format!("fused slot {s} has a label out of range"));
+                        }
+                        f >>= self.widths.label;
+                    }
+                    if !ok || f != 0 {
+                        return Err(format!(
+                            "fused slot {s} is not WORD-free, zero-ended labels"
+                        ));
+                    }
                 }
             } else {
                 if (v >> 2) & self.id_mask >= n {
@@ -695,6 +839,61 @@ impl<const S: usize> Bda2<S> {
                 // An empty slot, another row's inner slot, or a leaf: a leaf of another row
                 // fails the compare at its first character, whose label is not `x`.
                 if v & 1 == 0 {
+                    if F == 2 && v & self.check_mask == x << 1 | self.fused_bit {
+                        // A chain's nodes have one child each and hold no key: other bytes, or a
+                        // probe that ends inside the chain or at its end, is absent.
+                        i += w;
+                        let len = ((v >> self.inner_id_shift) & 3) as usize + 1;
+                        let rest = &b[i..];
+                        if rest.len() <= len {
+                            return None;
+                        }
+                        let want = (v >> (self.inner_id_shift + 2)) as u32;
+                        let got = if len == 1 {
+                            u32::from(rest[0])
+                        } else {
+                            let lo = u16::from_le_bytes([rest[0], rest[1]]);
+                            let hi = u16::from_le_bytes([rest[len - 2], rest[len - 1]]);
+                            u32::from(lo) | u32::from(hi) << (8 * (len - 2))
+                        };
+                        if got != want {
+                            return None;
+                        }
+                        i += len;
+                        base = ((v >> self.base_shift) & self.base_mask) as usize;
+                        continue;
+                    }
+                    if F == 1 && v & self.check_mask == x << 1 | self.fused_bit {
+                        // A chain's nodes have one child each and hold no key: another
+                        // character, or a probe that ends inside the chain or at its end, is
+                        // absent.
+                        i += w;
+                        let mut f = v >> self.inner_id_shift;
+                        loop {
+                            if i == b.len() {
+                                return None;
+                            }
+                            // SAFETY: as above.
+                            let (cp, w) = unsafe { decode(b, i) };
+                            let y = self.label(cp);
+                            if (cp as usize) < self.table_len {
+                                t.table(cp);
+                            }
+                            if y != f & self.label_mask {
+                                return None;
+                            }
+                            i += w;
+                            f >>= self.widths.label;
+                            if f == 0 {
+                                break;
+                            }
+                        }
+                        if i == b.len() {
+                            return None;
+                        }
+                        base = ((v >> self.base_shift) & self.base_mask) as usize;
+                        continue;
+                    }
                     return None;
                 }
                 return self.leaf(v, &b[i..], t);

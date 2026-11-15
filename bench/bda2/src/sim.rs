@@ -195,8 +195,8 @@ pub fn shuffled(n: usize, seed: u64) -> Vec<u32> {
 }
 
 /// Replays the cold pass over `keys` (sorted, the index's own) in `order`.
-pub fn cold_pass<const S: usize, K: AsRef<str>>(
-    d: &Bda2<S>,
+pub fn cold_pass<const S: usize, const F: u8, K: AsRef<str>>(
+    d: &Bda2<S, F>,
     keys: &[K],
     order: &[u32],
     queries: Queries,
