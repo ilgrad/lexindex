@@ -226,14 +226,62 @@ the pages instead of copying them.
 the index size and the pages are shared across processes. The mapped file must stay immutable while an
 index borrows it.
 
-A mapped index sits on small pages. `load` copies a table of 2 MiB or more into memory that asks for
-transparent huge pages; a `load_mmap` table stays in the page cache, which Linux maps through 4 KiB
-pages here. A 63.6 MB `DoubleArrayIndex` over a million domains on btrfs had 63.5 MB on huge pages
-through `load` and none through `load_mmap`, with or without `MADV_HUGEPAGE` on the mapping. The
-price is page walks, and only a table past the TLB's reach pays it: at 10 M keys a
-`PerfectHashIndex::id` reads its arena 8–11 % faster on huge pages, while a 5.5 MB double array
-walked over running text pays under a nanosecond. Where lookups matter more than load time or shared
-pages, use `load`.
+**A mapped index is on huge pages only where the filesystem gives it 2 MiB folios.** `load` copies a
+table of 2 MiB or more into memory that asks for transparent huge pages. A `load_mmap` table stays in
+the page cache, and Linux maps a 2 MiB range of it with one page-table entry only when that range of
+the file is cached as one 2 MiB folio and the mapping starts on a 2 MiB boundary. On btrfs it does
+not: a 63.6 MB `DoubleArrayIndex` over a million domains had 63.5 MB on huge pages through `load` and
+none through `load_mmap`. The price is page walks, and only a table past the TLB's reach pays it: at
+10 M keys a `PerfectHashIndex::id` reads its arena 8–11 % faster on huge pages, while a 5.5 MB double
+array walked over running text pays under a nanosecond. Where lookups matter more than load time or
+shared pages, use `load`, or keep the file on a tmpfs that gives it huge pages.
+
+What `load_mmap` got, in a fresh process after every key was looked up, on Linux 7.3.3
+(`7.3.3-200.fc44`) with transparent huge pages set to `enabled=madvise` and `shmem_enabled=never`.
+The file is a 15.5 MB `PerfectHashIndex` over a million domains, whose 7 whole 2 MiB ranges,
+14 336 kB, are the most that can be mapped this way; the tail past them stays on 4 KiB pages
+([`thp-mmap-2026-11-15-arz-bfcc658.txt`](https://github.com/ilgrad/lexindex/blob/main/bench/results/thp-mmap-2026-11-15-arz-bfcc658.txt)):
+
+| where the file is | as `save` wrote it | after one `MADV_COLLAPSE` |
+|---|---:|---:|
+| tmpfs mounted `huge=always` | 14 336 kB | 14 336 kB |
+| tmpfs mounted `huge=within_size` | 12 288 kB | 14 336 kB |
+| tmpfs mounted `huge=never` (`/dev/shm` here) | 0 kB | refused (`EINVAL`), 0 kB |
+| btrfs | 0 kB | refused (`EINVAL`), 0 kB |
+
+On both `huge=` mounts the kernel placed every mapping on a 2 MiB boundary; on `/dev/shm` it placed
+none there, in four runs. `MADV_HUGEPAGE` on a mapping before its first touch changed nothing on any
+of the four. ext4, xfs and every other filesystem are untested.
+
+So the recipe is a tmpfs mounted with `huge=within_size` (or `huge=always`, which needed no
+collapse), the blob saved onto it, and one `MADV_COLLAPSE` over the file after each write. The
+collapse went through a mapping of its own, as below, and a process that mapped the file afterwards
+got the 2 MiB pages:
+
+```bash
+sudo mount -t tmpfs -o huge=within_size tmpfs /srv/lexindex
+```
+
+```python
+import mmap
+
+path = "/srv/lexindex/catalog.bix"
+lexindex.PerfectHashIndex(keys).save(path)
+with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ) as m:
+    m.madvise(25)  # MADV_COLLAPSE (Linux 6.1+); Python's mmap module does not name it
+idx = lexindex.PerfectHashIndex.load_mmap(path)
+```
+
+The collapse is best effort. One run of this snippet in ten raised `OSError` (`ENOMEM`) at the
+`madvise`, with about 1 GB of memory free, and the next run went through.
+
+To check a running process, read its mapping of the file in `/proc/<pid>/smaps`: `ShmemPmdMapped`
+counts what is mapped 2 MiB at a time from a tmpfs file, `FilePmdMapped` the same from a disk
+filesystem's, and `Rss` the whole mapping.
+
+```bash
+grep -A 25 catalog.bix /proc/<pid>/smaps | grep -E '^(Rss|FilePmdMapped|ShmemPmdMapped):'
+```
 
 The loaders, on two axes — whether the bytes are copied and how far they are checked:
 
