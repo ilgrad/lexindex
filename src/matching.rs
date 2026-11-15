@@ -17,7 +17,9 @@ pub enum MatchBoundary {
     /// ASCII characters `[A-Za-z0-9_]`, so outside ASCII the two differ. Han and kana are
     /// alphanumeric, so a run of Chinese or Japanese is one word: `Word` finds a key in it only
     /// when the key spans the whole run, and [`Any`](Self::Any) is the boundary for a script
-    /// written without spaces. No case is folded.
+    /// written without spaces. A combining mark is not a word character, so in decomposed (NFD)
+    /// text a match can end before one, inside a grapheme: give the keys and the text one Unicode
+    /// normalisation form, NFC for choice. No case is folded.
     Word,
 }
 

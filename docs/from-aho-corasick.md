@@ -80,6 +80,10 @@ contract, on `DoubleArrayIndex` and `StringIndex`:
   flashtext's are the 63 ASCII ones, so on text outside ASCII the two can disagree. Han and kana
   are letters, so inside a run of Chinese or Japanese `word_boundary=True` finds only a key
   spanning the whole run: use `word_boundary=False` for a script written without spaces.
+- Keys match code point for code point: give the keys and the text one Unicode normalisation
+  form, NFC for choice (`unicodedata.normalize("NFC", s)`). In decomposed (NFD) text a combining
+  mark is a character of its own and not a word character, so `word_boundary=True` can end a match
+  before it, inside a grapheme: `"cafe"` is found in `"café"` spelled `e` + U+0301.
 - No case folding: see [case](#case).
 - The worst case is the length of the text times the length of the longest key.
 - `DictIndex` does not offer it; it keeps `longest_prefix`.

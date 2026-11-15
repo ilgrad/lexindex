@@ -647,7 +647,10 @@ impl PyStringIndex {
     /// character that is not a word character (alphanumeric in Unicode, or `_`) or at an edge of
     /// the text, and the longest key that does both wins. Han and kana are alphanumeric, so inside
     /// a run of Chinese or Japanese `word_boundary=True` finds only a key spanning the whole run:
-    /// use `word_boundary=False` for a script written without spaces. No case is folded:
+    /// use `word_boundary=False` for a script written without spaces. Give the keys and the text
+    /// one Unicode normalisation form, NFC for choice: keys match code point for code point, and
+    /// in decomposed (NFD) text a combining mark is a character of its own and not a word
+    /// character, so a match can end before it, inside a grapheme. No case is folded:
     /// `casefold()` the keys and the text alike for a match that ignores case. The worst case is
     /// the text's length times the longest key's: this is a walk from each start, not an
     /// Aho-Corasick automaton.
@@ -3051,7 +3054,10 @@ impl PyDoubleArrayIndex {
     /// character that is not a word character (alphanumeric in Unicode, or `_`) or at an edge of
     /// the text, and the longest key that does both wins. Han and kana are alphanumeric, so inside
     /// a run of Chinese or Japanese `word_boundary=True` finds only a key spanning the whole run:
-    /// use `word_boundary=False` for a script written without spaces. No case is folded:
+    /// use `word_boundary=False` for a script written without spaces. Give the keys and the text
+    /// one Unicode normalisation form, NFC for choice: keys match code point for code point, and
+    /// in decomposed (NFD) text a combining mark is a character of its own and not a word
+    /// character, so a match can end before it, inside a grapheme. No case is folded:
     /// `casefold()` the keys and the text alike for a match that ignores case. The worst case is
     /// the text's length times the longest key's: this is a walk from each start, not an
     /// Aho-Corasick automaton.

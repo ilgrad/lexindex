@@ -613,14 +613,17 @@ wins: "new york" is found in "new york city" and not in "new yorker". A word cha
 Rust's `char::is_alphanumeric` admits — the Unicode properties Alphabetic and Numeric — or `_`;
 Python's `str.isalnum` differs on a few combining marks. Han and kana are alphanumeric, so a run of
 Chinese or Japanese is one word: inside it `word_boundary=True` finds only a key spanning the whole
-run, and `word_boundary=False` is the scan for a script written without spaces. No case is
-folded: build over `k.casefold()` and match `text.casefold()`, and where folding changes a text's
-length (`"ß"` → `"ss"`) the offsets are the folded text's. Both indexes walk from each start
-rather than run an Aho-Corasick automaton, so the worst case is the text's length times the longest
-key's, reached by a text that keeps almost matching a long key; `StringIndex` and
-`DoubleArrayIndex` answer it alike, the double array a load a character. In Rust it is
-`for_each_match(text, MatchBoundary::Word, f)`, in byte offsets. Not offered: `DictIndex` (it has
-`longest_prefix`), the C ABI, the Polars plugin and the command line.
+run, and `word_boundary=False` is the scan for a script written without spaces. Give the keys and
+the text one Unicode normalisation form, NFC for choice (`unicodedata.normalize("NFC", s)`): keys
+match code point for code point, and in decomposed (NFD) text a combining mark is a character of
+its own and not a word character, so `word_boundary=True` can end a match before it, inside a
+grapheme. No case is folded: build over `k.casefold()` and match `text.casefold()`, and where
+folding changes a text's length (`"ß"` → `"ss"`) the offsets are the folded text's. Both indexes
+walk from each start rather than run an Aho-Corasick automaton, so the worst case is the text's
+length times the longest key's, reached by a text that keeps almost matching a long key;
+`StringIndex` and `DoubleArrayIndex` answer it alike, the double array a load a character. In Rust
+it is `for_each_match(text, MatchBoundary::Word, f)`, in byte offsets. Not offered: `DictIndex`
+(it has `longest_prefix`), the C ABI, the Polars plugin and the command line.
 
 It answers these queries and `id`, and nothing else: no `key(id)`, no `prefix`, no iteration — keep
 the key list, or build a `StringIndex` or `DictIndex` over the same keys, whose ids are the same.
