@@ -325,6 +325,20 @@ pub(crate) const REFUSED_BCL2: &str = "closed-hash: blob written by lexindex 4.x
      this version no longer computes; it stores no keys, so `lexindex dump` cannot convert it - \
      rebuild the index from the corpus it was built from, and expect new ids";
 
+/// What the hash indexes' fuzz shims ask a loaded blob: the empty key, a NUL, a character past the
+/// Basic Multilingual Plane, a long key, and the numbers below 1 024 spelled out, so that the
+/// lookups land on most slots of a table of a thousand, the remapped ones among them.
+#[cfg(feature = "fuzzing")]
+pub(crate) fn fuzz_probes() -> Vec<String> {
+    let mut probes: Vec<String> = ["", "\0", "a", "\u{10FFFF}", "key-0001"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    probes.push("x".repeat(300));
+    probes.extend((0..1024).map(|i| i.to_string()));
+    probes
+}
+
 /// FNV-1a over the bytes, then a splitmix64 finalizer for avalanche. Used as the 32-bit integrity
 /// check (its low half) of every lexindex-owned blob header, so an accidentally corrupted length or
 /// count fails cleanly at load instead of steering a query with a bogus bound. Keys are hashed by

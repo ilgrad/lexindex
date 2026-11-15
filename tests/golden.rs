@@ -625,6 +625,24 @@ fn the_fuzz_shims_accept_a_real_blob() {
     let blob = std::fs::read(data("golden-5.0.0-closed.bcl")).unwrap();
     assert!(lexindex::fuzzing::parse_closed_frame(&blob));
 
+    // The three hash blobs loaded and queried by their targets, every perfect-hash layout among
+    // them, and each refused by the others' shims.
+    for name in [
+        "golden-5.0.0-perfect.bmp",
+        "golden-5.0.0-perfect-fp.bmp",
+        "golden-5.0.0-perfect-overflow.bmp",
+        "golden-5.0.0-perfect-merged.bmp",
+        "golden-5.0.0-perfect-merged-fp.bmp",
+    ] {
+        let blob = std::fs::read(data(name)).unwrap();
+        assert!(lexindex::fuzzing::load_perfect(&blob), "{name}");
+    }
+    assert!(lexindex::fuzzing::load_compact(&compact));
+    assert!(lexindex::fuzzing::load_closed(&blob));
+    assert!(!lexindex::fuzzing::load_perfect(&compact));
+    assert!(!lexindex::fuzzing::load_compact(&perfect));
+    assert!(!lexindex::fuzzing::load_closed(&perfect));
+
     // The closed index's blob, through its own target; the other hash blobs are refused at the
     // magic, and its blob at theirs.
     let closed = std::fs::read(data("golden-5.0.0-closed.bcl")).unwrap();

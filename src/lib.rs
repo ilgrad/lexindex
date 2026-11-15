@@ -208,6 +208,26 @@ pub mod fuzzing {
         crate::ClosedHashIndex::fuzz_parse_frame(bytes)
     }
 
+    /// Load a `CompactHashIndex` blob both ways and query what loaded; `true` if the checked way
+    /// did. The framing stops before the perfect hash and the fingerprint table, and a query reads
+    /// both -- so this target asks: ids inside `[0, n)` from `id`, `id_unchecked` and `ids_of`.
+    pub fn load_compact(bytes: &[u8]) -> bool {
+        crate::CompactHashIndex::fuzz_load_and_query(bytes)
+    }
+
+    /// [`load_compact`] for a `ClosedHashIndex` blob, whose one loader verifies the payload
+    /// checksum: the bytes are loaded as they are and resealed, both checksums recomputed, so a
+    /// mutation reaches the perfect hash and the side table.
+    pub fn load_closed(bytes: &[u8]) -> bool {
+        crate::ClosedHashIndex::fuzz_load_and_query(bytes)
+    }
+
+    /// [`load_compact`] for a `PerfectHashIndex` blob, with every stored key read back by `key`
+    /// and asked for beside the strangers.
+    pub fn load_perfect(bytes: &[u8]) -> bool {
+        crate::PerfectHashIndex::fuzz_load_and_query(bytes)
+    }
+
     /// Load a `DictIndex` blob both ways and query what loaded; `true` if the checked way did.
     /// `from_bytes` walks the four per-block arrays and the mapping's loader takes them as they
     /// are, and the front-coded block data is read as the queries reach it either way, each

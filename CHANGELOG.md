@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **The hash indexes' fuzz targets query what they load.** `parse_perfect`, `parse_compact` and
+  `parse_closed` stopped at the framing, so the perfect hash, its remap, the fingerprint table and
+  the glue between them met a hostile blob only through the C ABI's target, behind two checksums.
+  Each now loads the bytes both ways (`ClosedHashIndex`, which has one loader, also with its
+  checksums recomputed) and holds `id`, `id_unchecked`, `ids_of` and `key` to `[0, n)`.
+
 ## [5.0.0] — 2026-11-06
 
 ### Deprecated

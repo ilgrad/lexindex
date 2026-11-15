@@ -813,6 +813,41 @@ impl PerfectHashIndex {
         true
     }
 
+    /// Load `bytes` both ways -- checked, and without the payload checksum as `load_mmap` loads --
+    /// and query what loaded; `true` if the checked way did. The perfect hash, its remap and the
+    /// side table are read past the framing, and a crafted blob may answer wrong ids, never ids
+    /// outside `[0, n)`: every stored key is read back and asked for, beside a fixed set of
+    /// strangers, through `id`, `id_unchecked` and `ids_of`.
+    #[cfg(feature = "fuzzing")]
+    pub(crate) fn fuzz_load_and_query(bytes: &[u8]) -> bool {
+        let checked = Self::from_bytes(bytes).ok();
+        let framed = Self::from_shared(SharedBytes::copy_of(bytes), false).ok();
+        assert!(
+            checked.is_none() || framed.is_some(),
+            "the framing is the checked path's"
+        );
+        for idx in checked.iter().chain(&framed) {
+            let n = idx.len();
+            let mut probes = crate::blob::fuzz_probes();
+            probes.extend((0..n.min(4096)).filter_map(|i| idx.key(i as u32).map(str::to_owned)));
+            assert_eq!(idx.key(n as u32), None, "key({n})");
+            for q in &probes {
+                assert!(idx.id(q).is_none_or(|id| (id as usize) < n), "id({q:?})");
+                assert!(
+                    (idx.id_unchecked(q) as usize) < n.max(1),
+                    "id_unchecked({q:?})"
+                );
+            }
+            assert!(
+                idx.ids_of(&probes)
+                    .iter()
+                    .flatten()
+                    .all(|&id| (id as usize) < n)
+            );
+        }
+        checked.is_some()
+    }
+
     fn parse_frame(blob: &SharedBytes, verify: bool) -> Result<Frame, IndexError> {
         let bytes = blob.as_ref();
         if bytes.len() < 4 {
