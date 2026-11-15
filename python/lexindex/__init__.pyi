@@ -654,6 +654,10 @@ class DictIndex:
     """The ``ids_of_bytes`` item standing for an absent key."""
 
     def __iter__(self) -> Iterator[tuple[str, int]]: ...
+    def iter_after(self, after: str) -> Iterator[tuple[str, int]]:
+        """``iter(index)`` resumed after ``after``, which is excluded whether or not it is a key:
+        hand back the last key a scan processed and get the rest, lazily."""
+
     def to_bytes(self) -> bytes: ...
     def serialized_len(self) -> int: ...
     @staticmethod

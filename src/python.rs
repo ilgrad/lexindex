@@ -2282,13 +2282,15 @@ impl PyDictIndex {
 
     /// Iterate every `(key, id)` in key (= id) order, lazily, a chunk of decodes at a time.
     fn __iter__(slf: Bound<'_, Self>) -> DictIndexIterator {
-        DictIndexIterator {
-            parent: slf.unbind(),
-            state: std::sync::Mutex::new(DictIterState {
-                buf: Vec::new().into_iter(),
-                next: 0,
-            }),
-        }
+        DictIndexIterator::from_rank(slf, 0)
+    }
+
+    /// ``iter(index)`` resumed **after** ``after``, which is excluded whether or not it is a key
+    /// -- the cursor form: hand back the last key a scan processed and get the rest, lazily. The
+    /// seek is one order lookup; the walk then runs as ``iter`` does, a chunk of decodes at a time.
+    fn iter_after(slf: Bound<'_, Self>, after: &str) -> DictIndexIterator {
+        let start = slf.get().inner.rank_after(after);
+        DictIndexIterator::from_rank(slf, start)
     }
 
     /// Serialise to a `bytes` blob.
@@ -2385,6 +2387,19 @@ pub struct DictIndexIterator {
 struct DictIterState {
     buf: std::vec::IntoIter<(String, u64)>,
     next: u64,
+}
+
+impl DictIndexIterator {
+    /// The keys of `index` in order, from rank `start` on.
+    fn from_rank(index: Bound<'_, PyDictIndex>, start: u64) -> Self {
+        Self {
+            parent: index.unbind(),
+            state: std::sync::Mutex::new(DictIterState {
+                buf: Vec::new().into_iter(),
+                next: start,
+            }),
+        }
+    }
 }
 
 #[pymethods]

@@ -645,6 +645,33 @@ def test_dict_index_build_to_file_takes_the_constructors_layout(tmp_path):
     assert [e.name for e in tmp_path.iterdir()] == ["paths.bdx"]
 
 
+def test_dict_index_iter_after_agrees_with_the_string_index_over_the_same_keys():
+    # StringIndex.iter_after is the transducer's own range seek, a separate implementation over the
+    # same ranks; small blocks and 2 500 keys put cursors on block edges and across the iterator's
+    # refill seam.
+    keys = sorted(f"item-{i:05}" for i in range(0, 5000, 2))
+    words = lexindex.DictIndex(keys, block=64)
+    fst = lexindex.StringIndex(keys)
+    for after in [
+        "",
+        "a",
+        keys[0],
+        keys[63],
+        keys[64],
+        "item-01023",
+        keys[1023],
+        keys[1024],
+        keys[-1],
+        "zzz",
+    ]:
+        expected = [(k, i) for i, k in enumerate(keys) if k > after]
+        assert list(words.iter_after(after)) == expected == list(fst.iter_after(after))
+    assert list(itertools.islice(words.iter_after(keys[10]), 2)) == [(keys[11], 11), (keys[12], 12)]
+    assert list(lexindex.DictIndex([]).iter_after("x")) == []
+    with pytest.raises(TypeError):
+        words.iter_after(7)
+
+
 def test_dict_index_from_sorted_is_the_constructors_index_and_checks_the_order():
     words = sorted({f"w{i * 7919 % 3000:04}" for i in range(3000)})
     for block in (256, 64, 1):

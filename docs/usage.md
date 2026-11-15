@@ -435,6 +435,7 @@ words.keys_of(range(lo, hi))       # ["apple", "apricot"] -- the keys alone, and
 words.range("apricot", "cherry")   # [("apricot", 1), ("banana", 2)]
 words.successor("az"), words.predecessor("az")   # ("banana", 2), ("apricot", 1)
 list(words)                        # [("apple", 0), ...], lazily
+list(words.iter_after("apricot"))  # [("banana", 2), ("cherry", 3)] -- after a cursor, lazily
 faster = DictIndex(words_list, block=64)    # 2.71 B/key against 2.62; id 257–266 ns against 280–293
 smaller = DictIndex(words_list, block="compact")  # a name for a point on that curve: "fast" is 128
                                                   # keys a block in microblocks of 8, "balanced"
@@ -583,9 +584,8 @@ the `lexindex` command leave the last two out unless told the vocabulary is clos
 
 Python offers what Rust does, index by index: the build, the streamed build to a file, `save`,
 `load`, `load_mmap`, the untrusted load, `id`, many ids in one call, `key` and the prefix family,
-wherever the Rust index has them; `DictIndex.iter_after` is the one cell **not offered** (its
-`iter` and `range` are). The other three front ends offer less, by design. Each cell below names
-what it offers, and what a cell does not name is **not offered**:
+wherever the Rust index has them. The other three front ends offer less, by design. Each cell
+below names what it offers, and what a cell does not name is **not offered**:
 
 | | C ABI | command line | Polars plugin |
 |---|---|---|---|
