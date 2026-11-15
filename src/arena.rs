@@ -813,8 +813,9 @@ impl StringArena {
         i: usize,
         want: Option<u8>,
     ) -> Option<((usize, usize), u8)> {
-        // SAFETY: `i < n`, and the load counted `n` bytes of fingerprints under `F` in the prefix.
         let fp = if F == 1 {
+            // SAFETY: `i < n`, and the load counted `n` bytes of fingerprints under `F` in the
+            // prefix.
             unsafe { *bytes.get_unchecked(HEADER + PARAMS + i) }
         } else {
             0
