@@ -99,6 +99,12 @@ ruff check . && ruff format --check .
   given, and `tests/data` is read-only seeds. A pull request that touches `src/` or `fuzz/` is
   fuzzed by ClusterFuzzLite for ten minutes; a crash fails the check and attaches the input to the
   run as an artifact, and `cargo +nightly fuzz run <target> <file>` replays it.
+- **Mutation testing runs on what a change touches**, not on the whole crate:
+  ```bash
+  git diff main > /tmp/change.diff && cargo mutants --in-diff /tmp/change.diff
+  ```
+  A missed mutant is a test to write, or a line in the pull request saying why it is equivalent.
+  `.cargo/mutants.toml` keeps gitignored files out of the copy cargo-mutants builds in.
 - **No new dependencies without discussion.** The runtime tree is `fst` + `memmap2`, and the Python
   wheel has no runtime dependencies at all. That is a feature people choose this library for.
 - **Every changed line should trace to the issue.** Adjacent cleanups make a diff harder to review

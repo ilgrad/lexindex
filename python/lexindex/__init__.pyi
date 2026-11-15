@@ -89,6 +89,10 @@ class StringIndex:
         One 8-byte native-endian item per key, aligned with ``keys``, ``MISSING_ID`` where a
         key is absent. ``np.frombuffer(buf, dtype=index.ID_DTYPE)`` shares the memory rather than
         copying it; ``ids_of`` has to build one Python ``int`` per key, which is what this avoids.
+
+        The ``bytes`` in the name is the output format, not the keys': keys here are ``str``.
+        ``bytes`` keys are taken by every lookup of ``CompactHashIndex`` and ``ClosedHashIndex``,
+        this method of theirs included.
         """
 
     def ids_into(self, keys: Sequence[str], out: Buffer) -> None:
@@ -136,6 +140,19 @@ class StringIndex:
         Offsets count characters. The empty key, if the index holds it, is not reported.
         """
 
+    def matches(self, text: str, *, word_boundary: bool = False) -> list[tuple[int, int, int]]:
+        """The keys found in ``text`` by a leftmost-longest scan, as ``(start, end, id)``.
+
+        At each start the longest key wins, the scan goes on after its end, and a start where no
+        key begins moves one character on. The matches do not overlap and come in text order;
+        offsets count characters; the empty key is never one. With ``word_boundary=True`` a match
+        must also begin and end beside a character that is not a word character (alphanumeric, or
+        ``_``) or at an edge of the text, and the longest key that does both wins. No case is
+        folded: ``casefold()`` the keys and the text alike to ignore case. The worst case is the
+        text's length times the longest key's: a walk from each start, not an Aho-Corasick
+        automaton.
+        """
+
     def longest_prefix(self, query: str) -> tuple[str, int] | None:
         """The longest key that is a prefix of ``query``, or ``None`` -- the longest match."""
 
@@ -151,6 +168,10 @@ class StringIndex:
     ) -> list[tuple[str, int]]: ...
     def subsequence(self, query: str, limit: int | None = None) -> list[tuple[str, int]]: ...
     def __iter__(self) -> Iterator[tuple[str, int]]: ...
+    def iter_after(self, after: str) -> Iterator[tuple[str, int]]:
+        """``iter(index)`` resumed after ``after``, which is excluded whether or not it is a key:
+        hand back the last key a scan processed and get the rest, lazily."""
+
     def to_bytes(self) -> bytes: ...
     def serialized_len(self) -> int: ...
     @staticmethod
@@ -275,6 +296,10 @@ class PerfectHashIndex:
         One 4-byte native-endian item per key, aligned with ``keys``, ``MISSING_ID`` where a
         key is absent. ``np.frombuffer(buf, dtype=index.ID_DTYPE)`` shares the memory rather than
         copying it; ``ids_of`` has to build one Python ``int`` per key, which is what this avoids.
+
+        The ``bytes`` in the name is the output format, not the keys': keys here are ``str``.
+        ``bytes`` keys are taken by every lookup of ``CompactHashIndex`` and ``ClosedHashIndex``,
+        this method of theirs included.
         """
 
     def ids_into(self, keys: Sequence[str], out: Buffer) -> None:
@@ -341,18 +366,22 @@ class CompactHashIndex:
 
     Membership is probabilistic (false-positive rate ``2 ** -fingerprint_bits``) and there is no
     reverse ``id -> key``. Use it when only ``string -> id`` is needed and size is paramount.
+
+    A key is a ``str`` or ``bytes`` wherever one is taken: ``bytes`` are hashed as they are, UTF-8
+    or not (byte-level tokens, digests), and a ``str`` as its UTF-8, so ``"中"`` and
+    ``"中".encode()`` are one key.
     """
 
     def __new__(
         cls,
-        items: Iterable[str],
+        items: Iterable[str | bytes],
         fingerprint_bytes: int | None = None,
         *,
         fingerprint_bits: int | None = None,
     ) -> CompactHashIndex: ...
     @staticmethod
     def build_to_file(
-        items: Iterable[str],
+        items: Iterable[str | bytes],
         path: str | os.PathLike[str],
         fingerprint_bytes: int | None = None,
         *,
@@ -371,29 +400,32 @@ class CompactHashIndex:
     def fingerprint_bits(self) -> int: ...
     def __len__(self) -> int: ...
     def __repr__(self) -> str: ...
-    def __contains__(self, key: str, /) -> bool: ...
+    def __contains__(self, key: str | bytes, /) -> bool: ...
     def is_empty(self) -> bool: ...
-    def id(self, key: str) -> int | None: ...
-    def id_unchecked(self, key: str) -> int: ...
-    def contains(self, key: str) -> bool: ...
-    def __getitem__(self, key: str, /) -> int:
+    def id(self, key: str | bytes) -> int | None: ...
+    def id_unchecked(self, key: str | bytes) -> int: ...
+    def contains(self, key: str | bytes) -> bool: ...
+    def __getitem__(self, key: str | bytes, /) -> int:
         """Dense id of ``key``, raising ``KeyError`` if it is absent — the dict spelling of
         ``id``. There is no ``__setitem__`` and no ``keys`` / ``values`` / ``items``: this is an
         immutable ``str -> int`` lookup, not a mapping."""
 
-    def get(self, key: str, default: _T | None = None) -> int | _T | None:
+    def get(self, key: str | bytes, default: _T | None = None) -> int | _T | None:
         """Dense id of ``key``, or ``default`` (``None`` unless given)."""
 
-    def ids_of(self, keys: Sequence[str]) -> list[int | None]: ...
-    def ids_of_bytes(self, keys: Sequence[str]) -> bytes:
+    def ids_of(self, keys: Sequence[str | bytes]) -> list[int | None]: ...
+    def ids_of_bytes(self, keys: Sequence[str | bytes]) -> bytes:
         """Batched ``id`` packed into a buffer instead of a list, for ``numpy`` / ``array`` callers.
 
         One 4-byte native-endian item per key, aligned with ``keys``, ``MISSING_ID`` where a
         key is absent. ``np.frombuffer(buf, dtype=index.ID_DTYPE)`` shares the memory rather than
         copying it; ``ids_of`` has to build one Python ``int`` per key, which is what this avoids.
+
+        The ``bytes`` in the name is the output format, not the keys': keys are ``str`` or
+        ``bytes``, as every lookup of this index and of ``ClosedHashIndex`` takes them.
         """
 
-    def ids_into(self, keys: Sequence[str], out: Buffer) -> None:
+    def ids_into(self, keys: Sequence[str | bytes], out: Buffer) -> None:
         """``ids_of_bytes`` written into memory the caller owns instead of a fresh ``bytes``.
 
         ``out`` is any writable C-contiguous buffer of ``ID_DTYPE`` items --
@@ -455,24 +487,38 @@ class ClosedHashIndex:
 
     ``id`` never says absent: a member's id, or some id in ``[0, n)`` for any other string. The
     index is the perfect hash alone, about 0.24 bytes per key. Use it when every query is a
-    member by construction; ``CompactHashIndex`` the moment a stranger can ask.
+    member by construction; ``CompactHashIndex`` the moment a stranger can ask. A key is a
+    ``str`` or ``bytes`` wherever one is taken, as in ``CompactHashIndex``.
     """
 
-    def __new__(cls, items: Iterable[str]) -> ClosedHashIndex: ...
+    def __new__(cls, items: Iterable[str | bytes]) -> ClosedHashIndex: ...
+    @staticmethod
+    def build_to_file(items: Iterable[str | bytes], path: str | os.PathLike[str]) -> int:
+        """The constructor for a corpus that does not fit in memory, written straight to ``path``.
+
+        The keys, in any order, are hashed as they come and their 16-byte pairs sorted in runs
+        that spill beside the output; the perfect hash is built from the merged runs a chunk at a
+        time, so neither the corpus nor its hashes are ever held whole. Byte for byte what the
+        constructor and ``save`` write. Returns the number of distinct keys written; an iterable
+        that raises aborts the build with ``path`` untouched.
+        """
     def __len__(self) -> int: ...
     def __repr__(self) -> str: ...
     def is_empty(self) -> bool: ...
-    def id(self, key: str) -> int:
+    def id(self, key: str | bytes) -> int:
         """Dense id of ``key`` if it is a member; some id in ``[0, n)`` otherwise, ``0`` for an
         empty index. Nothing stored can tell the two apart, so there is no ``__contains__`` and
         no ``__getitem__``."""
 
-    def ids_of(self, keys: Sequence[str]) -> list[int]: ...
-    def ids_of_bytes(self, keys: Sequence[str]) -> bytes:
+    def ids_of(self, keys: Sequence[str | bytes]) -> list[int]: ...
+    def ids_of_bytes(self, keys: Sequence[str | bytes]) -> bytes:
         """Batched ``id`` packed into a buffer: one 4-byte native-endian item per key, aligned
-        with ``keys``, for ``np.frombuffer(buf, dtype=index.ID_DTYPE)``."""
+        with ``keys``, for ``np.frombuffer(buf, dtype=index.ID_DTYPE)``.
 
-    def ids_into(self, keys: Sequence[str], out: Buffer) -> None:
+        The ``bytes`` in the name is the output format, not the keys': keys are ``str`` or
+        ``bytes``, as every lookup of this index and of ``CompactHashIndex`` takes them."""
+
+    def ids_into(self, keys: Sequence[str | bytes], out: Buffer) -> None:
         """``ids_of_bytes`` written into memory the caller owns: any writable C-contiguous
         buffer of ``ID_DTYPE`` items at least ``len(keys)`` long. A read-only, strided or
         mistyped buffer raises ``BufferError``; one shorter than ``keys`` raises ``ValueError``."""
@@ -532,11 +578,18 @@ class DictIndex:
         block, 128 stored 0.11--0.34 bytes per key less than the default 16 on fourteen corpora
         (2.62 -> 2.44 on the dictionary), for a longer scan whose cost is not measured yet.
         ``labels=True`` tries a dictionary of the corpus's trie labels as well and keeps it where
-        the blob comes out smaller -- at block 1024 a million paths go 9.323 -> 8.530 bytes per
-        key, under ``marisa-trie``'s 8.81 at its smallest; URLs, titles, identifiers and domains
-        2.7--3.8 % -- otherwise the bytes are the plain build's. A member lookup then reads 1.5
-        labels on average, +24 % instructions on those paths and +6--10 % elsewhere, counted and
-        not yet timed, which is why it is off by default."""
+        the blob comes out smaller -- at block 1024 a million paths go 9.093 -> 8.501 bytes per
+        key, under ``marisa-trie``'s 8.81 at its smallest; titles, URLs and identifiers
+        1.1--1.6 %, domains 0.6 % -- otherwise the bytes are the plain build's. A member lookup
+        then reads 1.5 labels on average, +24 % instructions on those paths and +6--10 %
+        elsewhere, counted and not yet timed, which is why it is off by default."""
+
+    @staticmethod
+    def from_sorted(items: Iterable[str], block: int = 256) -> DictIndex:
+        """Build from keys already in ascending byte order; a key below its predecessor raises
+        ``ValueError``. Adjacent duplicates are dropped, and the index is the constructor's, byte
+        for byte. ``block`` is keys a block, ``1..=1024``; the named profiles, ``micro`` and
+        ``labels`` are the constructor's alone."""
 
     @staticmethod
     def build_to_file(
@@ -627,7 +680,11 @@ class DictIndex:
     def ids_of_bytes(self, keys: Sequence[str]) -> bytes:
         """Batched ``id`` packed into a buffer: one 8-byte native-endian item per key, aligned
         with ``keys``, ``MISSING_ID`` where a key is absent, for
-        ``np.frombuffer(buf, dtype=index.ID_DTYPE)``."""
+        ``np.frombuffer(buf, dtype=index.ID_DTYPE)``.
+
+        The ``bytes`` in the name is the output format, not the keys': keys here are ``str``.
+        ``bytes`` keys are taken by every lookup of ``CompactHashIndex`` and ``ClosedHashIndex``,
+        this method of theirs included."""
 
     def ids_into(self, keys: Sequence[str], out: Buffer) -> None:
         """``ids_of_bytes`` written into memory the caller owns: any writable C-contiguous
@@ -650,6 +707,10 @@ class DictIndex:
     """The ``ids_of_bytes`` item standing for an absent key."""
 
     def __iter__(self) -> Iterator[tuple[str, int]]: ...
+    def iter_after(self, after: str) -> Iterator[tuple[str, int]]:
+        """``iter(index)`` resumed after ``after``, which is excluded whether or not it is a key:
+        hand back the last key a scan processed and get the rest, lazily."""
+
     def to_bytes(self) -> bytes: ...
     def serialized_len(self) -> int: ...
     @staticmethod
@@ -727,7 +788,11 @@ class HashedDictIndex:
     def ids_of_bytes(self, keys: Sequence[str]) -> bytes:
         """Batched ``id`` packed into a buffer: one 8-byte native-endian item per key, aligned
         with ``keys``, ``MISSING_ID`` where a key is absent, for
-        ``np.frombuffer(buf, dtype=index.ID_DTYPE)``."""
+        ``np.frombuffer(buf, dtype=index.ID_DTYPE)``.
+
+        The ``bytes`` in the name is the output format, not the keys': keys here are ``str``.
+        ``bytes`` keys are taken by every lookup of ``CompactHashIndex`` and ``ClosedHashIndex``,
+        this method of theirs included."""
 
     def ids_into(self, keys: Sequence[str], out: Buffer) -> None:
         """``ids_of_bytes`` written into memory the caller owns: any writable C-contiguous
@@ -818,6 +883,19 @@ class DoubleArrayIndex:
         ``common_prefix`` that a dictionary segmenter runs at every character: one call per text
         instead of one per character, which is where a loop over the characters spends its time.
         Offsets count characters. The empty key, if the index holds it, is not reported.
+        """
+
+    def matches(self, text: str, *, word_boundary: bool = False) -> list[tuple[int, int, int]]:
+        """The keys found in ``text`` by a leftmost-longest scan, as ``(start, end, id)``.
+
+        At each start the longest key wins, the scan goes on after its end, and a start where no
+        key begins moves one character on. The matches do not overlap and come in text order;
+        offsets count characters; the empty key is never one. With ``word_boundary=True`` a match
+        must also begin and end beside a character that is not a word character (alphanumeric, or
+        ``_``) or at an edge of the text, and the longest key that does both wins. No case is
+        folded: ``casefold()`` the keys and the text alike to ignore case. The worst case is the
+        text's length times the longest key's: a walk from each start, not an Aho-Corasick
+        automaton.
         """
 
     def longest_prefix(self, query: str) -> tuple[str, int] | None:

@@ -15,7 +15,7 @@ All notable changes to this project are documented here. The format follows
   `build_to_file`, and `has_sorted_ids()`. With `sorted_ids` a key's id is its rank, as
   `StringIndex` gives it: the rank is stored beside the key, in the fewest whole bytes that hold
   `n − 1` in a blocked arena and a `⌈log₂ n⌉`-bit field of a merged entry, and `id` reads it with
-  the key it compares, 3.0–5.3 more instructions a hit than the same index without it (counted,
+  the key it compares, 4.0–7.0 more instructions a hit than the same index without it (counted,
   eight corpora of a million keys). `key(id)` reads a table from id to slot, `⌈log₂ n⌉` bits a key and on
   by default; `key_lookup=False` leaves it out. At a million keys the ranks take 2.5 bytes a key
   (3 in a blocked arena) and the table 2.5 (counted). The file build ranks a source it takes in
@@ -23,7 +23,7 @@ All notable changes to this project are documented here. The format follows
   constructors keep writing `BMP9` byte for byte, and 5.0 and 5.1 do not read `BMPA`.
 - **`HashRevision::Own`: `PerfectHashIndex` on its own key hash.** 5.0's hash up to 16 bytes, 4.x's
   folded products above, which takes 167.7 / 176.0 instructions a hit on UUIDs / URLs against
-  182.9 / 191.4 (counted). It is weaker only where this index needs no strength: keys of 97 bytes
+  180.9 / 188.4 (counted). It is weaker only where this index needs no strength: keys of 97 bytes
   or more can be made to share all 128 bits of it, and such keys form a run sorted by key that a
   lookup bisects in at most `⌈log₂ run⌉ + 1` compares. `hash_revision="own"` in Python.
 - **`plan` admits the perfect hash where ids must be ordered.** `Needs::ordered` without `prefix`,
@@ -32,6 +32,107 @@ All notable changes to this project are documented here. The format follows
   options it was built with, and refuses one built without `key_lookup`, whose keys it cannot read
   back. The C ABI opens a `BMPA` blob; building one there is not offered, nor in the Polars plugin
   yet.
+- **The hash indexes' fuzz targets query what they load.** `parse_perfect`, `parse_compact` and
+  `parse_closed` stopped at the framing, so the perfect hash, its remap, the fingerprint table and
+  the glue between them met a hostile blob only through the C ABI's target, behind two checksums.
+  Each now loads the bytes both ways (`ClosedHashIndex`, which has one loader, also with its
+  checksums recomputed) and holds `id`, `id_unchecked`, `ids_of` and `key` to `[0, n)`.
+
+- **A fuzz target that builds.** Every other target starts from a blob, so the builders met only
+  proptest's few dozen short keys. `build_differential` takes its keys from the input, builds the
+  double array and one more family over them, and holds each index to the sorted distinct keys,
+  before and after its blob is written and loaded back: ranks for the ordered indexes, every
+  prefix the double array's walks report, one dense id a key for the hash indexes, and the same
+  bytes from sorted input. It runs daily with the others and on every pull request.
+
+- **Wheels for Windows on Arm (`win_arm64`).** Built on an Arm runner and installed and run there
+  before upload, like every other abi3 wheel; until now `pip` on that platform built from the sdist.
+
+- **Byte keys on `CompactHashIndex` and `ClosedHashIndex`: keys of any bytes, UTF-8 or not** —
+  byte-level tokens, digests, keys in a legacy encoding. In Rust the `&str` forms keep their
+  bounds and each gains a `_bytes` twin: `build_bits_bytes`, `build_bits_to_file_bytes`,
+  `id_bytes`, `id_unchecked_bytes`, `contains_bytes` and `ids_of_bytes` on the first,
+  `build_bytes`, `build_to_file_bytes`, `id_bytes` and `ids_of_bytes` on the second. In Python both
+  take `bytes` wherever they take `str`. A `str` key is its UTF-8 bytes, so a key built one way
+  answers the other and the blob is byte for byte the same; no format changed. A property holds
+  both to the set of their keys over random bytes, and `examples/byte_vocab.py` maps a byte-level
+  BPE vocabulary to its ranks and encodes with it. The indexes that store keys still take `str`
+  only; the design notes say what each would need. The C ABI, the Polars plugin and the command
+  line do not offer byte keys.
+
+- **Four Python methods the Rust side already had.** `ClosedHashIndex.build_to_file(items, path)`
+  builds a closed vocabulary that does not fit in memory, as `CompactHashIndex.build_to_file` does,
+  and takes `bytes` keys as the constructor does. `DictIndex.from_sorted(items, block=256)` builds
+  from keys already in byte order, the constructor's index byte for byte, and raises `ValueError`
+  on a key below its predecessor. `StringIndex.iter_after(after)` and
+  `DictIndex.iter_after(after)` are `iter()` resumed after a cursor, lazily. `ClosedHashIndex`
+  still has no `[]`: the dict spelling raises `KeyError` for a key the index does not hold, and
+  this one cannot tell such a key from a member. A new table in the usage guide says what the C
+  ABI, the command line and the Polars plugin offer for each index, and writes "not offered" where
+  they do not. The guide had the plugin refusing `DoubleArrayIndex`, which it serves since
+  lexindex-polars 0.2.0.
+
+- **`matches()`: the keys of a lexicon found in a text, leftmost-longest and without overlaps,**
+  on `StringIndex` and `DoubleArrayIndex`. At each start the longest key wins, the scan goes on
+  after its end, and a start where no key begins moves one character on. Python's
+  `matches(text, *, word_boundary=False)` returns `(start, end, id)` in characters, as
+  `occurrences` does; Rust's `for_each_match(text, boundary, f)` reports byte offsets, and the
+  boundary is the new `#[non_exhaustive]` enum `MatchBoundary`. Under `MatchBoundary::Word`
+  (`word_boundary=True`) a match must begin and end beside a non-word character — a word character
+  is alphanumeric in Unicode, or `_` — or at an edge of the text. No case is folded. It is a walk
+  from each start, not an Aho-Corasick automaton: the worst case is the text's length times the
+  longest key's. A property holds both indexes to a naive scan under both boundaries, and the
+  double array's fuzz target asks it. `DictIndex`, the C ABI, the Polars plugin and the command
+  line do not offer it.
+
+### Fixed
+
+- **A merged-arena build asked for the thread count once a trie level.** The answer reads the
+  process's cgroup files, 39 system calls counted on Fedora 44, so a `PerfectHashIndex` build made
+  about 39 for each byte of its longest key. It is asked only for a level wide enough to split now;
+  the blob is the same.
+
+### Changed
+
+- **The batch paths prefetch on aarch64.** Every software prefetch in the crate ends in two helpers,
+  which issued `_mm_prefetch` on x86_64 and nothing anywhere else; on aarch64 they now issue
+  `prfm pldl1keep` through `asm!`, so `ids_of` on the hash indexes and `DictIndex` look ahead on
+  Linux arm64 and Apple silicon as they do on x86_64. Every other architecture still prefetches
+  nothing. Answers are unchanged: a prefetch is a hint.
+
+- **`DictIndex` blobs without trie labels are 1.98–2.48 % smaller on text.** The phrase miner
+  charges a candidate's storage at three times its cost where it charged six, so a plain or
+  character-coded blob (`BDX3`, `BDX4`) keeps phrases it used to refuse. At a million keys and
+  block 1024: paths 9.277 → 9.093 bytes a key, URLs 7.243 → 7.065, English titles 7.178 → 7.017,
+  identifiers 5.055 → 4.931, domains 4.345 → 4.239, PyPI names 3.998 → 3.903, Russian and Chinese
+  titles −2.4 and −2.5 %; the word list, DNA, decimal ids, UUIDs and random keys keep their blob.
+  A lookup moved by −0.5…+0.8 % of its instructions (`id`) and −0.4…+0.2 % (`key_into`), and a
+  build by +1.4…+2.9 %, counted and not yet timed. The format is the same and so is every id: 5.0
+  reads the new blobs, and the golden blobs, too small for the miner, are unchanged. The labelled
+  half of `labels=True` keeps 5.0's factor, under which paths, English titles and URLs come out
+  smallest, so its labelled blobs are 5.0's byte for byte.
+
+- **Python's batch lookups take no reference per key.** `ids_of`, `ids_of_bytes` and `ids_into`
+  held each key through a `PyBackedStr`, one reference taken through the list's iterator and one
+  given back after the lookups; they now hold the keys through one tuple — a `tuple` as it is, a
+  `list` copied by CPython — and borrow each key's UTF-8 from it. Over a list of 200 000 words,
+  45–56 fewer instructions a key, counted and not yet timed: `ClosedHashIndex.ids_of` 490.6 →
+  441.4 (−10.0 %), `CompactHashIndex` −10.1 %, `PerfectHashIndex` −7.9 %, `DoubleArrayIndex`
+  −7.6 %, `StringIndex` −3.6 %, `DictIndex` −1.8 %. Any other sequence is read as before, and
+  every refusal (a `str`, a non-sequence, an item that is not a `str`) is the same exception with
+  the same message. On `CompactHashIndex` and `ClosedHashIndex`, which take `bytes` keys too
+  (above), a `bytes` key still takes a reference, and an item that is neither is a `TypeError`.
+
+- **`CompactHashIndex` and `ClosedHashIndex` accept `bytes` keys in Python** where a `bytes` key
+  was a `TypeError`, as above. An `int` is still one.
+
+### Documentation
+
+- **A mapped index sits on small pages on btrfs, not everywhere.** The usage guide said it of every
+  filesystem. On Linux 7.3.3 a `load_mmap` blob on a tmpfs mounted `huge=always` was mapped 2 MiB at
+  a time in every whole 2 MiB range, and on one mounted `huge=within_size` after one
+  `MADV_COLLAPSE`; on btrfs and on `/dev/shm` it got none. The guide now gives what each got, the
+  recipe, and the `smaps` fields that show it; `bench/thp_mmap.py` counts them.
 
 ## [5.0.0] — 2026-11-06
 

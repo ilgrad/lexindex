@@ -267,10 +267,13 @@ impl DictIndex {
             }
             // The block start is one load and the data it names another, so they are pulled in as
             // two passes rather than one: the second cannot be issued until the first has landed.
+            // The block's microblock offsets and route words are addressed by `b` alone, so they
+            // go with the first.
             for &b in bound.iter().take(m) {
                 if b > 0 {
                     self.blocks.prefetch(b - 1);
                 }
+                self.prefetch_block(b);
             }
             // A block's entries are contiguous, so the whole run is pulled in, not just its first
             // line: at 128 keys a block is several lines and the scan walks all of them.
@@ -666,8 +669,13 @@ impl DictIndex {
     /// # Ok::<(), lexindex::IndexError>(())
     /// ```
     pub fn iter_after(&self, after: &str) -> impl Iterator<Item = (String, u64)> + '_ {
+        self.iter_from(self.rank_after(after))
+    }
+
+    /// The rank [`iter_after`](Self::iter_after) starts at: the first key above `after`.
+    pub(crate) fn rank_after(&self, after: &str) -> u64 {
         let (rank, found) = self.locate_query(after);
-        self.iter_from(rank + u64::from(found))
+        rank + u64::from(found)
     }
 
     /// [`iter`](Self::iter) from rank `start` on.

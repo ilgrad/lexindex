@@ -13,7 +13,9 @@
 
 use crate::IndexError;
 use crate::blob::SharedBytes;
-use crate::hash::{fingerprint_full, hash_key, hash_pair, hash_pair_bytes};
+use crate::hash::{
+    fingerprint_full, fingerprint_full_bytes, hash_key, hash_key_bytes, hash_pair, hash_pair_bytes,
+};
 use crate::mphf::Mphf;
 use crate::pages::Pages;
 
@@ -966,6 +968,41 @@ impl CompactHashIndex {
         Self::build_from_pairs(pairs, fingerprint_bits)
     }
 
+    /// [`build_bits`](Self::build_bits) over keys of any bytes, UTF-8 or not: byte-level tokens,
+    /// digests, keys in a legacy encoding. A key is hashed as its bytes, and a `&str` key hashes as
+    /// its UTF-8, so a key built either way answers either way and the two builds write the same
+    /// blob. The lookups for such keys are the `_bytes` forms: [`id_bytes`](Self::id_bytes),
+    /// [`id_unchecked_bytes`](Self::id_unchecked_bytes), [`contains_bytes`](Self::contains_bytes)
+    /// and [`ids_of_bytes`](Self::ids_of_bytes).
+    ///
+    /// ```
+    /// use lexindex::CompactHashIndex;
+    /// // Byte-level tokens: two are not UTF-8, one is the first two bytes of "中".
+    /// let tokens: [&[u8]; 4] = [b"the", b"\xff", b"\xe4\xb8", "中".as_bytes()];
+    /// let idx = CompactHashIndex::build_bits_bytes(tokens, 16)?;
+    /// let id = idx.id_bytes(b"\xe4\xb8").expect("a member");
+    /// assert_eq!(idx.id_unchecked_bytes(b"\xe4\xb8"), id);
+    /// assert_eq!(idx.id("中"), idx.id_bytes("中".as_bytes())); // a str key is its UTF-8 bytes
+    /// assert!(idx.contains_bytes(b"\xff"));
+    /// assert_eq!(idx.ids_of_bytes(&tokens).len(), 4);
+    /// let from_str = CompactHashIndex::build_bits(["the", "中"], 16)?;
+    /// let from_utf8 = CompactHashIndex::build_bits_bytes(["the".as_bytes(), "中".as_bytes()], 16)?;
+    /// assert_eq!(from_str.to_bytes()?, from_utf8.to_bytes()?);
+    /// # Ok::<(), lexindex::IndexError>(())
+    /// ```
+    pub fn build_bits_bytes<I, B>(items: I, fingerprint_bits: u32) -> Result<Self, IndexError>
+    where
+        I: IntoIterator<Item = B>,
+        B: AsRef<[u8]>,
+    {
+        check_fingerprint_bits(fingerprint_bits)?;
+        let pairs = items
+            .into_iter()
+            .map(|k| hash_pair_bytes(k.as_ref()))
+            .collect();
+        Self::build_from_pairs(pairs, fingerprint_bits)
+    }
+
     /// [`build_bits`](Self::build_bits) after the hashing pass: `pairs` holds
     /// `(hash_key, fingerprint_full)` per key, in any order. Split out so the Python binding can
     /// hash items one at a time while it still holds the GIL and hand over only the 16-byte pairs.
@@ -1101,28 +1138,61 @@ impl CompactHashIndex {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
+        Self::build_to_file_with(
+            items.into_iter().map(|s| hash_pair(s.as_ref())),
+            path.as_ref(),
+            fingerprint_bits,
+            || Ok(()),
+            Budget::DEFAULT,
+        )
+    }
+
+    /// [`build_bits_to_file`](Self::build_bits_to_file) over keys of any bytes, as
+    /// [`build_bits_bytes`](Self::build_bits_bytes) is to [`build_bits`](Self::build_bits): the
+    /// same file for the same keys, whichever way they are passed.
+    ///
+    /// ```
+    /// use lexindex::CompactHashIndex;
+    /// # let dir = std::env::temp_dir().join("lexindex-doc-compact-build-bytes-to-file");
+    /// # std::fs::create_dir_all(&dir).unwrap();
+    /// # let path = dir.join("tokens.bch");
+    /// let n = CompactHashIndex::build_bits_to_file_bytes([&b"\xff\xfe"[..], b"ok"], &path, 8)?;
+    /// assert_eq!(n, 2);
+    /// assert!(CompactHashIndex::load(&path)?.id_bytes(b"\xff\xfe").is_some());
+    /// # std::fs::remove_dir_all(&dir).unwrap();
+    /// # Ok::<(), lexindex::IndexError>(())
+    /// ```
+    pub fn build_bits_to_file_bytes<I, B>(
+        items: I,
+        path: impl AsRef<std::path::Path>,
+        fingerprint_bits: u32,
+    ) -> Result<usize, IndexError>
+    where
+        I: IntoIterator<Item = B>,
+        B: AsRef<[u8]>,
+    {
         Self::build_to_file_checked(items, path, fingerprint_bits, || Ok(()))
     }
 
-    /// [`build_bits_to_file`](Self::build_bits_to_file) with a last word from the caller, asked
-    /// once the input has ended — before the merge, so a source that failed does not pay for one
-    /// — and again **inside** the atomic write, before the rename that publishes the file. It
-    /// exists for a source that cannot report failure through its iterator: the Python binding
-    /// adapts an arbitrary iterable, and one that raises halfway simply stops.
-    pub(crate) fn build_to_file_checked<I, S, C>(
+    /// [`build_bits_to_file_bytes`](Self::build_bits_to_file_bytes) with a last word from the
+    /// caller, asked once the input has ended — before the merge, so a source that failed does
+    /// not pay for one — and again **inside** the atomic write, before the rename that publishes
+    /// the file. It exists for a source that cannot report failure through its iterator: the
+    /// Python binding adapts an arbitrary iterable, and one that raises halfway simply stops.
+    pub(crate) fn build_to_file_checked<I, B, C>(
         items: I,
         path: impl AsRef<std::path::Path>,
         fingerprint_bits: u32,
         check: C,
     ) -> Result<usize, IndexError>
     where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
+        I: IntoIterator<Item = B>,
+        B: AsRef<[u8]>,
         C: FnMut() -> Result<(), IndexError>,
     {
         check_fingerprint_bits(fingerprint_bits)?;
         Self::build_to_file_with(
-            items.into_iter().map(|s| hash_pair(s.as_ref())),
+            items.into_iter().map(|k| hash_pair_bytes(k.as_ref())),
             path.as_ref(),
             fingerprint_bits,
             check,
@@ -1393,9 +1463,10 @@ impl CompactHashIndex {
         self.id_bytes(key.as_bytes())
     }
 
-    /// [`id`](Self::id) over the key's bytes.
+    /// [`id`](Self::id) for a key of any bytes, UTF-8 or not; `id(k)` is `id_bytes(k.as_bytes())`.
+    /// See [`build_bits_bytes`](Self::build_bits_bytes).
     #[inline(always)]
-    pub(crate) fn id_bytes(&self, key: &[u8]) -> Option<u32> {
+    pub fn id_bytes(&self, key: &[u8]) -> Option<u32> {
         if self.side.is_empty() {
             // The overwhelming case (no hash collision anywhere in the index): one predicted
             // branch, then exactly the side-free lookup. Both hashes come from a single pass over
@@ -1440,6 +1511,18 @@ impl CompactHashIndex {
         self.slot_for(h).unwrap_or(0) as u32
     }
 
+    /// [`id_unchecked`](Self::id_unchecked) for a key of any bytes, UTF-8 or not.
+    #[inline]
+    pub fn id_unchecked_bytes(&self, key: &[u8]) -> u32 {
+        let h = hash_key_bytes(key);
+        if !self.side.is_empty() {
+            if let Some(id) = self.side_lookup(h, fingerprint_full_bytes(key)) {
+                return id;
+            }
+        }
+        self.slot_for(h).unwrap_or(0) as u32
+    }
+
     /// Batched [`id`](Self::id): one call for many keys, aligned with the input (`None` where
     /// the fingerprint rejects). Three prefetch pipelines run ahead of three dependent misses —
     /// the *key bytes* before hashing, the MPH's own stream (32 queries in flight), and the
@@ -1459,6 +1542,16 @@ impl CompactHashIndex {
     /// precede the fingerprint compare, which defeats the batched layout.
     pub fn ids_of<S: AsRef<str>>(&self, keys: &[S]) -> Vec<Option<u32>> {
         self.ids_of_with(keys.len(), |i| keys[i].as_ref().as_bytes())
+    }
+
+    /// [`ids_of`](Self::ids_of) for keys of any bytes, UTF-8 or not.
+    ///
+    /// The name means byte *keys* here. The Python method of the same name is another thing: it
+    /// takes keys, `str` or `bytes`, and returns the ids packed into one `bytes` buffer. This
+    /// method's Python counterpart is `ids_of`, which takes byte keys as every Python lookup of
+    /// this index does.
+    pub fn ids_of_bytes<B: AsRef<[u8]>>(&self, keys: &[B]) -> Vec<Option<u32>> {
+        self.ids_of_with(keys.len(), |i| keys[i].as_ref())
     }
 
     /// [`ids_of`](Self::ids_of) over `n` keys given as bytes by position, for a caller whose keys
@@ -1513,6 +1606,11 @@ impl CompactHashIndex {
     /// Whether `key` is present (subject to the fingerprint false-positive rate).
     pub fn contains(&self, key: &str) -> bool {
         self.id(key).is_some()
+    }
+
+    /// [`contains`](Self::contains) for a key of any bytes, UTF-8 or not.
+    pub fn contains_bytes(&self, key: &[u8]) -> bool {
+        self.id_bytes(key).is_some()
     }
 
     /// Serialised header + owned sections (the fingerprint table is borrowed separately): shared by
@@ -1593,6 +1691,64 @@ impl CompactHashIndex {
     #[cfg(feature = "fuzzing")]
     pub(crate) fn fuzz_parse_frame(bytes: &[u8], verify: bool) -> bool {
         Self::parse_frame(&SharedBytes::copy_of(bytes), verify).is_ok()
+    }
+
+    /// Load `bytes` both ways -- checked, and without the payload checksum as `load_mmap` loads --
+    /// and query what loaded; `true` if the checked way did. The perfect hash, its remap, the
+    /// fingerprint table and the side table are read past the framing, and a crafted blob may
+    /// answer wrong ids, never ids outside `[0, n)`, through `id`, `id_unchecked` and `ids_of`.
+    #[cfg(feature = "fuzzing")]
+    pub(crate) fn fuzz_load_and_query(bytes: &[u8]) -> bool {
+        let checked = Self::from_bytes(bytes).ok();
+        let framed = Self::from_shared(SharedBytes::copy_of(bytes), false).ok();
+        assert!(
+            checked.is_none() || framed.is_some(),
+            "the framing is the checked path's"
+        );
+        let probes = crate::blob::fuzz_probes();
+        for idx in checked.iter().chain(&framed) {
+            let n = idx.len();
+            for q in &probes {
+                assert!(idx.id(q).is_none_or(|id| (id as usize) < n), "id({q:?})");
+                assert!(
+                    (idx.id_unchecked(q) as usize) < n.max(1),
+                    "id_unchecked({q:?})"
+                );
+            }
+            assert!(
+                idx.ids_of(&probes)
+                    .iter()
+                    .flatten()
+                    .all(|&id| (id as usize) < n)
+            );
+        }
+        checked.is_some()
+    }
+
+    /// Every remap entry of a build over `remapped` at each boundary value in turn
+    /// ([`Mphf::with_remap_boundaries`]), written out, and every byte position of a build over
+    /// `small` overwritten with each ([`crate::blob::fuzz_overwrites`]): each copy loaded and
+    /// queried by [`fuzz_load_and_query`](Self::fuzz_load_and_query). How many of each ran.
+    #[cfg(feature = "fuzzing")]
+    pub(crate) fn fuzz_boundaries(remapped: &[String], small: &[String]) -> (usize, usize) {
+        let mut idx = Self::build_bits(remapped, 8).expect("a build");
+        let variants = idx
+            .mph
+            .as_ref()
+            .map_or_else(Vec::new, Mphf::with_remap_boundaries);
+        let remaps = variants.len();
+        for mph in variants {
+            let kept = idx.mph.replace(mph);
+            Self::fuzz_load_and_query(&idx.to_bytes().expect("a blob"));
+            idx.mph = kept;
+        }
+        let blob = Self::build_bits(small, 8)
+            .expect("a build")
+            .to_bytes()
+            .expect("a blob");
+        let overwrites =
+            crate::blob::fuzz_overwrites(&blob, small.len(), Self::fuzz_load_and_query);
+        (remaps, overwrites)
     }
 
     fn parse_frame(blob: &SharedBytes, verify: bool) -> Result<Frame, IndexError> {
@@ -2750,6 +2906,63 @@ mod tests {
             assert_eq!(mapped.id(w), idx.id(w));
         }
         assert!(!mapped.contains("k999"));
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// A `&str` key is its UTF-8 bytes: the builds over either write one blob, in memory and to a
+    /// file, and every lookup answers alike. Keys that are not UTF-8 -- a lone continuation byte,
+    /// a cut three-byte sequence, `0xFF` -- build and answer like any other.
+    #[test]
+    fn a_str_key_is_its_utf8_bytes_and_any_bytes_are_a_key() {
+        let strs = ["", "the", "中", "中文", "naïve", "🎉"];
+        let bytes: Vec<&[u8]> = strs.iter().map(|s| s.as_bytes()).collect();
+        let from_strs = CompactHashIndex::build_bits(strs, 16).unwrap();
+        let from_bytes = CompactHashIndex::build_bits_bytes(&bytes, 16).unwrap();
+        assert_eq!(
+            from_strs.to_bytes().unwrap(),
+            from_bytes.to_bytes().unwrap()
+        );
+        for s in strs {
+            assert_eq!(from_strs.id(s), from_bytes.id_bytes(s.as_bytes()));
+            assert_eq!(
+                from_strs.id_unchecked(s),
+                from_bytes.id_unchecked_bytes(s.as_bytes())
+            );
+            assert_eq!(
+                from_strs.contains(s),
+                from_bytes.contains_bytes(s.as_bytes())
+            );
+        }
+        assert_eq!(from_strs.ids_of(&strs), from_bytes.ids_of_bytes(&bytes));
+
+        let mut keys: Vec<Vec<u8>> = bytes.iter().map(|b| b.to_vec()).collect();
+        keys.extend([
+            vec![0x80],
+            "中".as_bytes()[..2].to_vec(),
+            vec![0xFF, 0xFE],
+            vec![0xFF],
+        ]);
+        assert_eq!(
+            keys.iter()
+                .filter(|k| std::str::from_utf8(k).is_err())
+                .count(),
+            4
+        );
+        let idx = CompactHashIndex::build_bits_bytes(&keys, 32).unwrap();
+        let mut ids: Vec<u32> = keys.iter().map(|k| idx.id_bytes(k).unwrap()).collect();
+        assert_eq!(
+            idx.ids_of_bytes(&keys),
+            ids.iter().map(|&id| Some(id)).collect::<Vec<_>>()
+        );
+        ids.sort_unstable();
+        assert_eq!(ids, (0..keys.len() as u32).collect::<Vec<_>>());
+        let path = tmp("bytes.bch");
+        assert_eq!(
+            CompactHashIndex::build_bits_to_file_bytes(&keys, &path, 32).unwrap(),
+            keys.len()
+        );
+        assert!(std::fs::read(&path).unwrap() == idx.to_bytes().unwrap());
+        no_scratch_beside(&path);
         std::fs::remove_file(&path).ok();
     }
 }

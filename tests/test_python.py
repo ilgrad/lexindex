@@ -2,6 +2,7 @@
 
 import array
 import ast
+import collections.abc
 import importlib.metadata
 import importlib.util
 import inspect
@@ -249,6 +250,34 @@ def test_compact_hash_build_to_file_aborts_when_the_iterable_raises(tmp_path):
     with pytest.raises(TypeError):
         lexindex.CompactHashIndex.build_to_file([1, 2], p)
     assert [e.name for e in tmp_path.iterdir()] == ["dict.bch"]
+
+
+def test_closed_hash_build_to_file_writes_what_the_constructor_would(tmp_path):
+    keys = [f"tok-{i % 700}" for i in range(1000)] + [b"\xff", "\u4e2d".encode()[:2]]
+    p = tmp_path / "vocab.bcl"
+    assert lexindex.ClosedHashIndex.build_to_file((k for k in keys), p) == 702
+    assert p.read_bytes() == lexindex.ClosedHashIndex(keys).to_bytes()
+    loaded = lexindex.ClosedHashIndex.load(p)
+    assert sorted(loaded.ids_of(list(dict.fromkeys(keys)))) == list(range(702))
+    assert [e.name for e in tmp_path.iterdir()] == ["vocab.bcl"]  # no scratch left beside it
+
+
+def test_closed_hash_build_to_file_aborts_when_the_iterable_raises(tmp_path):
+    p = tmp_path / "vocab.bcl"
+    p.write_bytes(b"previous")
+
+    def raising():
+        yield "alpha"
+        yield b"beta"
+        raise RuntimeError("source failed")
+
+    with pytest.raises(RuntimeError, match="source failed"):
+        lexindex.ClosedHashIndex.build_to_file(raising(), p)
+    assert p.read_bytes() == b"previous"
+    with pytest.raises(TypeError):
+        lexindex.ClosedHashIndex.build_to_file([1, 2], p)
+    assert p.read_bytes() == b"previous"
+    assert [e.name for e in tmp_path.iterdir()] == ["vocab.bcl"]
 
 
 def test_compact_hash_empty_and_corrupt():
@@ -589,6 +618,61 @@ def test_occurrences_is_common_prefix_at_every_character_in_character_offsets():
         assert all(text[s:e] == keys[i] for s, e, i in want), text
 
 
+def _naive_matches(keys, text, word_boundary):
+    """The leftmost-longest scan from its definition, in character offsets."""
+    ids = {k: i for i, k in enumerate(sorted(set(keys)))}
+
+    def word(c):
+        return c.isalnum() or c == "_"
+
+    out, k = [], 0
+    while k < len(text):
+        fits = [
+            key
+            for key in ids
+            if key
+            and text.startswith(key, k)
+            and not (
+                word_boundary
+                and (
+                    (k > 0 and word(text[k - 1]))
+                    or (k + len(key) < len(text) and word(text[k + len(key)]))
+                )
+            )
+        ]
+        if fits:
+            key = max(fits, key=len)
+            out.append((k, k + len(key), ids[key]))
+            k += len(key)
+        else:
+            k += 1
+    return out
+
+
+def test_matches_is_the_leftmost_longest_scan_in_character_offsets():
+    # Multi-byte keys and keys across a space, the empty key held (never a match), and texts on
+    # both sides of the double array's 256-byte stack buffers.
+    keys = ["", "new", "new york", "york", "or", "中国", "中国人", "国人", "é", "éa", "a_b", "😀"]
+    texts = ["new york or newark", "中国人民", "xéab中国z", "", "a_b a_bc 😀new", "café éa"]
+    texts.append(" ".join(texts) * 20)
+    for cls in (lexindex.StringIndex, lexindex.DoubleArrayIndex):
+        idx = cls(keys)
+        for text in texts:
+            for word_boundary in (False, True):
+                want = _naive_matches(keys, text, word_boundary)
+                got = idx.matches(text, word_boundary=word_boundary)
+                assert got == want, (cls, text, word_boundary)
+                assert all(text[s:e] == sorted(set(keys))[i] for s, e, i in got)
+        assert idx.matches("new york or newark") == [(0, 8, 3), (9, 11, 4), (12, 15, 2)]
+        assert idx.matches("new york or newark", word_boundary=True) == [(0, 8, 3), (9, 11, 4)]
+        # No case is folded; casefold both sides to ignore case.
+        assert idx.matches("NEW YORK") == []
+        folded = cls(k.casefold() for k in keys)
+        assert folded.matches("NEW YORK".casefold()) == [(0, 8, 3)]
+        with pytest.raises(TypeError):
+            idx.matches("new york", True)
+
+
 def test_dict_index_build_to_file_writes_what_the_constructor_would(tmp_path):
     words = [f"token-{i * 7919 % 10007:05}" for i in range(20_000)]  # duplicates fold
     distinct = sorted(set(words))
@@ -615,6 +699,49 @@ def test_dict_index_build_to_file_takes_the_constructors_layout(tmp_path):
     lexindex.DictIndex.build_to_file(iter(paths), p, labels=True)
     assert p.read_bytes()[:4] == b"BDX5"
     assert [e.name for e in tmp_path.iterdir()] == ["paths.bdx"]
+
+
+def test_dict_index_iter_after_agrees_with_the_string_index_over_the_same_keys():
+    # StringIndex.iter_after is the transducer's own range seek, a separate implementation over the
+    # same ranks; small blocks and 2 500 keys put cursors on block edges and across the iterator's
+    # refill seam.
+    keys = sorted(f"item-{i:05}" for i in range(0, 5000, 2))
+    words = lexindex.DictIndex(keys, block=64)
+    fst = lexindex.StringIndex(keys)
+    for after in [
+        "",
+        "a",
+        keys[0],
+        keys[63],
+        keys[64],
+        "item-01023",
+        keys[1023],
+        keys[1024],
+        keys[-1],
+        "zzz",
+    ]:
+        expected = [(k, i) for i, k in enumerate(keys) if k > after]
+        assert list(words.iter_after(after)) == expected == list(fst.iter_after(after))
+    assert list(itertools.islice(words.iter_after(keys[10]), 2)) == [(keys[11], 11), (keys[12], 12)]
+    assert list(lexindex.DictIndex([]).iter_after("x")) == []
+    with pytest.raises(TypeError):
+        words.iter_after(7)
+
+
+def test_dict_index_from_sorted_is_the_constructors_index_and_checks_the_order():
+    words = sorted({f"w{i * 7919 % 3000:04}" for i in range(3000)})
+    for block in (256, 64, 1):
+        built = lexindex.DictIndex.from_sorted(iter(words), block=block)
+        assert built.to_bytes() == lexindex.DictIndex(words, block=block).to_bytes()
+    assert len(lexindex.DictIndex.from_sorted(["a", "a", "b"])) == 2
+    with pytest.raises(ValueError, match="predecessor"):
+        lexindex.DictIndex.from_sorted(["b", "a"])
+    with pytest.raises(ValueError):
+        lexindex.DictIndex.from_sorted(words, block=0)
+    with pytest.raises(TypeError):
+        lexindex.DictIndex.from_sorted(["a", 7])
+    with pytest.raises(TypeError):
+        lexindex.DictIndex.from_sorted(words, block="compact")
 
 
 def test_dict_index_build_to_file_aborts_when_the_iterable_raises(tmp_path):
@@ -851,6 +978,19 @@ def test_string_index_iter_crosses_the_refill_boundary():
         assert len(list(lexindex.StringIndex(keys[:n]))) == n
 
 
+def test_string_index_iter_after_is_the_keys_above_the_cursor():
+    # 2 500 keys cross the iterator's refill seam twice, so a cursor that repeats or drops a key
+    # at a chunk boundary shows.
+    keys = sorted(f"item-{i:05}" for i in range(0, 5000, 2))
+    si = lexindex.StringIndex(keys)
+    for after in ["", "a", keys[0], keys[1], "item-01023", keys[1023], keys[1024], keys[-1], "zzz"]:
+        assert list(si.iter_after(after)) == [(k, i) for i, k in enumerate(keys) if k > after]
+    assert list(itertools.islice(si.iter_after(keys[10]), 2)) == [(keys[11], 11), (keys[12], 12)]
+    assert list(lexindex.StringIndex([]).iter_after("x")) == []
+    with pytest.raises(TypeError):
+        si.iter_after(7)
+
+
 def test_string_index_from_sorted(tmp_path):
     keys = ["apple", "apricot", "apricot", "banana"]
     si = lexindex.StringIndex.from_sorted(iter(keys))
@@ -1031,8 +1171,6 @@ def test_query_limit_truncates_and_matches_unlimited():
     [
         lexindex.StringIndex,
         lexindex.PerfectHashIndex,
-        lexindex.CompactHashIndex,
-        lexindex.ClosedHashIndex,
         lexindex.DictIndex,
         lexindex.DoubleArrayIndex,
     ],
@@ -1041,7 +1179,8 @@ def test_bulk_arguments_reject_non_strings(ctor):
     """Keys are read as borrowed views of the Python `str` rather than copied into `String`.
 
     That is a different extractor, so pin the type contract it must keep: `str` only, and a clear
-    `TypeError` — never a silent coercion of `bytes` or an integer.
+    `TypeError` — never a silent coercion of `bytes` or an integer. The two indexes that store no
+    keys take `bytes` as well, below.
     """
     idx = ctor(["delta", "alpha", "charlie", "bravo"])
     with pytest.raises(TypeError):
@@ -1050,6 +1189,70 @@ def test_bulk_arguments_reject_non_strings(ctor):
         ctor([b"alpha"])
     with pytest.raises(TypeError):
         idx.ids_of([b"alpha"])
+
+
+# Not UTF-8: a lone continuation byte, the first two bytes of "中", and 0xFF.
+_NOT_UTF8 = [b"\x80", "中".encode()[:2], b"\xff", b"\xff\xfe"]
+
+
+@pytest.mark.parametrize("ctor", [lexindex.CompactHashIndex, lexindex.ClosedHashIndex])
+def test_keyless_indexes_take_bytes_where_they_take_str(ctor, tmp_path):
+    """A `str` key is its UTF-8 bytes: one blob, one id, whichever way a key is passed; `bytes`
+    that are not UTF-8 are keys like any other; an integer is still a `TypeError`."""
+    words = ["delta", "alpha", "中文", "naïve", ""]
+    encoded = [w.encode() for w in words]
+    assert (
+        ctor(words).to_bytes()
+        == ctor(encoded).to_bytes()
+        == ctor([*words[:2], *encoded[2:]]).to_bytes()
+    )
+    idx = ctor([*words, *_NOT_UTF8])
+    assert idx.ids_of(words) == idx.ids_of(encoded) == [idx.id(w.encode()) for w in words]
+    ids = idx.ids_of([*encoded, *_NOT_UTF8])
+    assert sorted(ids) == list(range(len(idx))) == list(range(len(words) + len(_NOT_UTF8)))
+    assert all(idx.id(k) == i for k, i in zip([*words, *_NOT_UTF8], ids, strict=True))
+    packed = array.array("I")
+    packed.frombytes(idx.ids_of_bytes(_NOT_UTF8))
+    out = array.array("I", bytes(4 * len(_NOT_UTF8)))
+    idx.ids_into(_NOT_UTF8, out)
+    assert packed.tolist() == out.tolist() == ids[len(words) :]
+    with pytest.raises(TypeError):
+        ctor([1, 2])
+    with pytest.raises(TypeError):
+        idx.id(1)
+    with pytest.raises(TypeError):
+        idx.ids_of([b"alpha", 1])
+
+
+def test_compact_hash_index_takes_bytes_in_every_lookup_and_build(tmp_path):
+    idx = lexindex.CompactHashIndex(["alpha", *_NOT_UTF8], fingerprint_bits=32)
+    for key in [b"alpha", "alpha", *_NOT_UTF8]:
+        assert key in idx and idx.contains(key)
+        assert idx[key] == idx.get(key) == idx.id(key) == idx.id_unchecked(key)
+    assert b"beta" not in idx and idx.get(b"beta", -1) == -1
+    with pytest.raises(KeyError) as missing:
+        idx[b"\xfe"]
+    assert missing.value.args == (b"\xfe",)
+    path = tmp_path / "bytes.bch"
+    n = lexindex.CompactHashIndex.build_to_file(
+        (k for k in [b"alpha", *_NOT_UTF8]), path, fingerprint_bits=32
+    )
+    assert n == 5 and path.read_bytes() == idx.to_bytes()
+
+
+def test_the_byte_vocab_example_encodes_as_a_dict_does():
+    script = Path(__file__).resolve().parent.parent / "examples" / "byte_vocab.py"
+    run = subprocess.run(
+        [sys.executable, str(script), "--words", "600", "--merges", "120"],
+        capture_output=True,
+        encoding="utf-8",
+        timeout=120,
+        check=True,
+    )
+    vocab, encoded, _ = run.stdout.splitlines()
+    tokens, not_utf8 = (int(x) for x in re.findall(r"(\d+) tokens, (\d+) of them", vocab)[0])
+    assert tokens > 256 and not_utf8 > 0
+    assert encoded.endswith("the same as the dict: True")
 
 
 def test_multibyte_keys_survive_the_borrowed_path():
@@ -1119,6 +1322,89 @@ def test_ids_of_bytes_matches_ids_of(ctor):
     expected = [cls.MISSING_ID if i is None else i for i in idx.ids_of(probes)]
     assert unpacked == expected
     assert unpacked[1] == cls.MISSING_ID  # "zulu" was never a key
+
+
+_BATCH_CTORS = [
+    lexindex.StringIndex,
+    lexindex.PerfectHashIndex,
+    lambda items: lexindex.CompactHashIndex(items, fingerprint_bits=32),
+    lexindex.ClosedHashIndex,
+    lexindex.DictIndex,
+    lambda items: lexindex.HashedDictIndex.from_dict(lexindex.DictIndex(items), 32),
+    lexindex.DoubleArrayIndex,
+]
+
+
+def _batches(idx):
+    """Every batch lookup `idx` offers, as a function from the keys to what it answers."""
+    calls = [idx.ids_of]
+    if hasattr(idx, "ids_of_bytes"):
+        code = "Q" if type(idx).ID_DTYPE == "uint64" else "I"
+
+        def into(keys):
+            out = array.array(code, [0] * 8)
+            idx.ids_into(keys, out)
+            return out.tolist()
+
+        calls += [idx.ids_of_bytes, into]
+    return calls
+
+
+@pytest.mark.parametrize("ctor", _BATCH_CTORS)
+def test_batch_lookups_take_any_sequence_of_str_and_refuse_the_rest(ctor):
+    """A tuple, a list, a list subclass read through its own iterator and any other sequence
+    answer as the list does, over keys made for the call and keys outside ASCII; a `str`, an
+    iterator, a non-sequence, an item that is not a `str` (nor `bytes`, on the two indexes that
+    store no key) and a lone surrogate are refused."""
+    words = ["alpha", "bravo", "café", "delta", "日本語"]
+    idx = ctor(words)
+    probes = ["日本語", "alpha", "café", "delta"]
+    want = idx.ids_of(probes)
+    assert want == [idx.id(k) for k in probes]
+
+    class Backwards(list):
+        def __iter__(self):
+            return reversed(self[:])
+
+    class Seq(collections.abc.Sequence):
+        def __init__(self, items):
+            self.items = items
+
+        def __len__(self):
+            return len(self.items)
+
+        def __getitem__(self, i):
+            return self.items[i]
+
+    fresh = ["".join(reversed(k[::-1])) for k in probes]
+    assert all(f is not k for f, k in zip(fresh, probes, strict=True))
+    for call in _batches(idx):
+        first = call(probes)
+        assert call(tuple(probes)) == first
+        assert call(fresh) == first
+        assert call(Seq(probes)) == first
+        assert call(Backwards(reversed(probes))) == first
+        assert call([]) == call(())
+        bad_keys = ["alpha", 5, iter(probes), {"alpha": 0}, range(3), ["alpha", None]]
+        if isinstance(idx, lexindex.CompactHashIndex | lexindex.ClosedHashIndex):
+            assert call([b"alpha", "alpha"]) == call(["alpha", b"alpha"]) == call(["alpha"] * 2)
+        else:
+            bad_keys.append([b"alpha"])
+        for bad in bad_keys:
+            with pytest.raises(TypeError):
+                call(bad)
+        with pytest.raises(UnicodeEncodeError):
+            call(["alpha", "\ud800"])
+
+
+@pytest.mark.parametrize("ctor", _BATCH_CTORS)
+def test_batch_lookups_take_a_numpy_array_of_str(ctor):
+    np = _numpy_or_skip()
+    words = ["alpha", "bravo", "café", "delta"]
+    idx = ctor(words)
+    probes = ["café", "alpha", "delta"]
+    for call in _batches(idx):
+        assert call(np.array(probes)) == call(probes)
 
 
 def test_ids_of_bytes_is_empty_for_no_keys():
@@ -2385,3 +2671,95 @@ def test_the_ngram_hints_example_runs_on_a_synthetic_shard():
     assert [line.split(":")[0] for line in lines[:3]] == ["n= 6", "n=10", "n=20"]
     hinted, right = (float(x) for x in re.findall(r"([\d.]+)%", lines[3]))
     assert hinted > 50 and right > 80  # the synthetic documents repeat their sentences
+
+
+# --- the documentation's Python fences ------------------------------------------------------------
+
+_ROOT = Path(__file__).resolve().parent.parent
+_NOT_RUN = re.compile(r"<!--\s*not run:\s*(.+?)\s*-->")
+_SETUP = re.compile(r"<!--\s*fence setup:\s*(.+?)\s*-->")
+_SNIPPET = re.compile(r'^--8<--\s+"([^"]+)"\s*$')
+
+
+def _doc_pages():
+    """Every page the documentation shows: the README, and each Markdown file under `docs/`."""
+    return [_ROOT / "README.md", *sorted((_ROOT / "docs").rglob("*.md"))]
+
+
+def _page_lines(path):
+    """`(file, line number, text)` for each line of the page as rendered: a `--8<--` line stands
+    for the file it names, as `pymdownx.snippets` reads it."""
+    out = []
+    for number, text in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        m = _SNIPPET.match(text)
+        if m:
+            out.extend(_page_lines(_ROOT / m.group(1)))
+        else:
+            out.append((path.relative_to(_ROOT), number, text))
+    return out
+
+
+def _python_fences(path):
+    """`(where, source, reason, setup)` for each Python fence of the page: `reason` where an HTML
+    comment on the line above says why it is not run, `setup` where one gives a line of Python that
+    stands in for what the page has the reader do first."""
+    lines = _page_lines(path)
+    fences, i = [], 0
+    while i < len(lines):
+        if lines[i][2].strip() == "```python":
+            end = next(j for j in range(i + 1, len(lines)) if lines[j][2].strip().startswith("```"))
+            above = next((t for _, _, t in reversed(lines[:i]) if t.strip()), "")
+            reason, setup = _NOT_RUN.search(above), _SETUP.search(above)
+            where = f"{lines[i][0]}:{lines[i][1]}"
+            source = "\n".join(t for _, _, t in lines[i + 1 : end])
+            fences.append((where, source, reason and reason.group(1), setup and setup.group(1)))
+            i = end
+        i += 1
+    return fences
+
+
+def _missing_module(source):
+    """The first top-level module the fence imports that is not installed, or None."""
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            names = [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            names = [node.module]
+        else:
+            continue
+        for name in names:
+            if importlib.util.find_spec(name.split(".")[0]) is None:
+                return name.split(".")[0]
+    return None
+
+
+@pytest.mark.parametrize(
+    "page",
+    [p for p in _doc_pages() if _python_fences(p)],
+    ids=lambda p: str(p.relative_to(_ROOT)),
+)
+def test_every_python_fence_of_a_page_runs(page, tmp_path, monkeypatch):
+    """A page's fences run in order in one namespace, the way a reader pastes them, in a directory
+    of their own. A fence under ``<!-- not run: why -->`` is left out, and one under
+    ``<!-- fence setup: code -->`` runs after that line; one that imports a module this
+    environment does not have skips the rest of the page, which may build on it."""
+    monkeypatch.chdir(tmp_path)
+    namespace = {"__name__": "__doc_fence__"}
+    for where, source, reason, setup in _python_fences(page):
+        if reason is not None:
+            continue
+        missing = _missing_module(source)
+        if missing is not None:
+            pytest.skip(f"{where} and the rest of the page: no module {missing!r}")
+        if setup is not None:
+            exec(compile(setup, f"{where} (setup)", "exec"), namespace)
+        exec(compile(source, where, "exec"), namespace)
+
+
+@pytest.mark.parametrize("name", ["quickstart.py", "bridge_clustering.py", "polars_ids.py"])
+def test_the_example_runs(name, tmp_path):
+    script = _ROOT / "examples" / name
+    missing = _missing_module(script.read_text(encoding="utf-8"))
+    if missing is not None:
+        pytest.skip(f"no module {missing!r}")
+    subprocess.run([sys.executable, str(script)], cwd=tmp_path, timeout=120, check=True)

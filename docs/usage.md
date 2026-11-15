@@ -87,12 +87,14 @@ where the key count, the mean length and both shared-prefix distances are counte
 than sampled; only the three unmeasurable constants still come from a sample, and that sample is
 the hash draw above, which does not depend on the corpus being in hand. So it is not an
 approximation of `plan`: on a 925 MB, 7 343 721-line path list the two print the **same ladder to
-the byte**, at 0.27 GB of resident memory against 1.30 and in less wall time. The runs go in a
+the byte**, at a peak of 277 MiB resident against 1 387 MiB
+([`plan-file-rss-2026-11-15-arz-7e28003.txt`](https://github.com/ilgrad/lexindex/blob/main/bench/results/plan-file-rss-2026-11-15-arz-7e28003.txt)). The runs go in a
 directory beside the file and are removed however the call ends, so that directory must be
 writable.
 
 ## `StringIndex` — ordered, FST-backed
 
+<!-- fence setup: open("sorted-keys.txt", "w").write("apple\nbanana\n"); unsorted = ["banana", "apple"] -->
 ```python
 import lexindex
 
@@ -124,6 +126,8 @@ idx.common_prefix("applesauce")  # [("apple", 0)]  — the keys that are prefixe
 idx.longest_prefix("applesauce") # ("apple", 0)    — what a longest-match tokeniser takes
 idx.occurrences("cherry-apple")  # [(0, 6, 3), (7, 12, 0)]  — every key in a text, as (start, end,
                                  # id) in characters: common_prefix at every position, in one call
+idx.matches("cherry-apple")      # [(0, 6, 3), (7, 12, 0)]  — leftmost-longest, no overlaps;
+idx.matches("cherry-apple", word_boundary=True)  # whole words only: see DoubleArrayIndex below
 idx.range("apricot", "cherry")   # [("apricot", 1), ("banana", 2)]  — [lo, hi)
 idx.successor("ba")      # ("banana", 2)   — smallest key ≥ query
 idx.predecessor("ba")    # ("apricot", 1)  — largest key ≤ query
@@ -143,6 +147,8 @@ idx.range_count("apricot", "cherry")  # 2  — what range() would return, uncoun
 # builds a giant list and never decodes a key twice
 list(idx)                # [("apple", 0), ("apricot", 1), ("banana", 2), ("cherry", 3)]
 dict(idx)                # {"apple": 0, "apricot": 1, "banana": 2, "cherry": 3}
+list(idx.iter_after("apricot"))  # [("banana", 2), ("cherry", 3)] -- resumed after a cursor, which
+                                 # need not be a key
 
 # every query takes a limit: stop after that many matches, walking no further
 idx.prefix("ap", limit=1)        # [("apple", 0)]
@@ -194,6 +200,7 @@ no intermediate `Vec` at all.
 
 ### Persistence and zero-copy loading
 
+<!-- fence setup: idx.save("theirs.bix") -->
 ```python
 idx.save("catalog.bix")                            # write a flat, relocatable blob
 idx = lexindex.StringIndex.load("catalog.bix")     # read it back into RAM
@@ -219,14 +226,63 @@ the pages instead of copying them.
 the index size and the pages are shared across processes. The mapped file must stay immutable while an
 index borrows it.
 
-A mapped index sits on small pages. `load` copies a table of 2 MiB or more into memory that asks for
-transparent huge pages; a `load_mmap` table stays in the page cache, which Linux maps through 4 KiB
-pages here. A 63.6 MB `DoubleArrayIndex` over a million domains on btrfs had 63.5 MB on huge pages
-through `load` and none through `load_mmap`, with or without `MADV_HUGEPAGE` on the mapping. The
-price is page walks, and only a table past the TLB's reach pays it: at 10 M keys a
-`PerfectHashIndex::id` reads its arena 8–11 % faster on huge pages, while a 5.5 MB double array
-walked over running text pays under a nanosecond. Where lookups matter more than load time or shared
-pages, use `load`.
+**A mapped index is on huge pages only where the filesystem gives it 2 MiB folios.** `load` copies a
+table of 2 MiB or more into memory that asks for transparent huge pages. A `load_mmap` table stays in
+the page cache, and Linux maps a 2 MiB range of it with one page-table entry only when that range of
+the file is cached as one 2 MiB folio and the mapping starts on a 2 MiB boundary. On btrfs it does
+not: a 63.6 MB `DoubleArrayIndex` over a million domains had 63.5 MB on huge pages through `load` and
+none through `load_mmap`. The price is page walks, and only a table past the TLB's reach pays it: at
+10 M keys a `PerfectHashIndex::id` reads its arena 8–11 % faster on huge pages, while a 5.5 MB double
+array walked over running text pays under a nanosecond. Where lookups matter more than load time or
+shared pages, use `load`, or keep the file on a tmpfs that gives it huge pages.
+
+What `load_mmap` got, in a fresh process after every key was looked up, on Linux 7.3.3
+(`7.3.3-200.fc44`) with transparent huge pages set to `enabled=madvise` and `shmem_enabled=never`.
+The file is a 15.5 MB `PerfectHashIndex` over a million domains, whose 7 whole 2 MiB ranges,
+14 336 kB, are the most that can be mapped this way; the tail past them stays on 4 KiB pages
+([`thp-mmap-2026-11-15-arz-bfcc658.txt`](https://github.com/ilgrad/lexindex/blob/main/bench/results/thp-mmap-2026-11-15-arz-bfcc658.txt)):
+
+| where the file is | as `save` wrote it | after one `MADV_COLLAPSE` |
+|---|---:|---:|
+| tmpfs mounted `huge=always` | 14 336 kB | 14 336 kB |
+| tmpfs mounted `huge=within_size` | 12 288 kB | 14 336 kB |
+| tmpfs mounted `huge=never` (`/dev/shm` here) | 0 kB | refused (`EINVAL`), 0 kB |
+| btrfs | 0 kB | refused (`EINVAL`), 0 kB |
+
+On both `huge=` mounts the kernel placed every mapping on a 2 MiB boundary; on `/dev/shm` it placed
+none there, in four runs. `MADV_HUGEPAGE` on a mapping before its first touch changed nothing on any
+of the four. ext4, xfs and every other filesystem are untested.
+
+So the recipe is a tmpfs mounted with `huge=within_size` (or `huge=always`, which needed no
+collapse), the blob saved onto it, and one `MADV_COLLAPSE` over the file after each write. The
+collapse went through a mapping of its own, as below, and a process that mapped the file afterwards
+got the 2 MiB pages:
+
+```bash
+sudo mount -t tmpfs -o huge=within_size tmpfs /srv/lexindex
+```
+
+<!-- not run: it writes to the tmpfs mount above, which needs root -->
+```python
+import mmap
+
+path = "/srv/lexindex/catalog.bix"
+lexindex.PerfectHashIndex(keys).save(path)
+with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ) as m:
+    m.madvise(25)  # MADV_COLLAPSE (Linux 6.1+); Python's mmap module does not name it
+idx = lexindex.PerfectHashIndex.load_mmap(path)
+```
+
+The collapse is best effort. One run of this snippet in ten raised `OSError` (`ENOMEM`) at the
+`madvise`, with about 1 GB of memory free, and the next run went through.
+
+To check a running process, read its mapping of the file in `/proc/<pid>/smaps`: `ShmemPmdMapped`
+counts what is mapped 2 MiB at a time from a tmpfs file, `FilePmdMapped` the same from a disk
+filesystem's, and `Rss` the whole mapping.
+
+```bash
+grep -A 25 catalog.bix /proc/<pid>/smaps | grep -E '^(Rss|FilePmdMapped|ShmemPmdMapped):'
+```
 
 The loaders, on two axes — whether the bytes are copied and how far they are checked:
 
@@ -246,6 +302,7 @@ matching one can **panic** instead of returning. In Python that surfaces as
 `pyo3_runtime.PanicException`, which derives from `BaseException` and so slips past
 `except ValueError`.
 
+<!-- not run: two alternatives, each over a blob of its own kind -->
 ```python
 idx = lexindex.StringIndex.from_untrusted_bytes(data)          # a blob someone else wrote
 ov = lexindex.Overlay.from_untrusted_bytes(data, lexindex.StringIndex)   # …or one wrapping it
@@ -284,6 +341,7 @@ blob from before 1.0 is a `ValueError` naming the type to rebuild.
 
 ## `PerfectHashIndex` — exact lookup with `id → key`
 
+<!-- fence setup: open("keys.txt", "w").write("alpha\nbeta\n"); stop_words = ["a", "an", "the"]; urls = ["https://example.org/a/very/long/path"] -->
 ```python
 from lexindex import PerfectHashIndex
 
@@ -337,6 +395,11 @@ dict_ = CompactHashIndex.load_mmap("verbs.bch")   # fingerprint table mapped zer
 # A corpus that does not fit in memory: hashed as it streams, the pairs sorted in runs beside the
 # output, the perfect hash built from them a chunk at a time -- the same file `save` writes.
 n = CompactHashIndex.build_to_file((line.rstrip() for line in open("keys.txt")), "verbs.bch")
+
+# Keys of any bytes, UTF-8 or not, wherever a str is taken: a str key is its UTF-8, so "中" and
+# "中".encode() are one key. Byte-level tokens, digests, a legacy encoding.
+tokens = CompactHashIndex([b" the", b"\xe4\xb8", b"\xff"], fingerprint_bits=32)
+tokens.id(b"\xe4\xb8")         # the first two bytes of "中" -- no str can hold them
 ```
 
 ### Choosing the fingerprint width
@@ -374,8 +437,20 @@ false-positive chance on a non-member, and it cannot map an id back to a string.
 fixed vocabulary's on-disk / mmap footprint dominates; use `PerfectHashIndex` when you need exact
 membership or `id → key`, or `StringIndex` when you need order or fuzzy/prefix.
 
+**Byte keys.** This index and `ClosedHashIndex` store no key, so they take `bytes` (in Rust `&[u8]`,
+through the `_bytes` forms: `build_bits_bytes`, `build_bits_to_file_bytes`, `id_bytes`,
+`id_unchecked_bytes`, `contains_bytes`, `ids_of_bytes`) as they take `str`. One name means two
+things across the languages: Rust's `ids_of_bytes` takes byte keys, while Python's returns the
+ids packed into `bytes` and, on these two indexes, takes keys of either kind.
+[`examples/byte_vocab.py`](https://github.com/ilgrad/lexindex/blob/main/examples/byte_vocab.py)
+maps a byte-level BPE vocabulary to its ranks, many of its tokens not UTF-8, and encodes with
+it. Not offered: the five indexes that store keys (the [design notes](design.md#keys-are-bytes)
+say what each would need), `Overlay`, an Arrow `binary` column in `ids_of_arrow`, the C ABI and
+the command line, which take UTF-8, and the Polars plugin, which reads `String` columns.
+
 ## `ClosedHashIndex` — the perfect hash and nothing else
 
+<!-- fence setup: open("vocab.txt", "w").write("the\nof\nand\nto\n") -->
 ```python
 from lexindex import ClosedHashIndex
 
@@ -385,8 +460,11 @@ from lexindex import ClosedHashIndex
 vocab = ClosedHashIndex(["the", "of", "and", "to"])
 i = vocab.id("the")            # the id CompactHashIndex([...]).id_unchecked("the") gives
 ids = vocab.ids_of(["to", "of"])   # list[int]; ids_of_bytes / ids_into as on the other indexes
+vocab.id(b"\xff")              # bytes as well as str, as CompactHashIndex takes them
 vocab.save("vocab.bcl")
 vocab = ClosedHashIndex.load("vocab.bcl")   # no load_mmap: the whole blob is the perfect hash
+# A corpus that does not fit in memory: hashed as it streams, the bytes save writes.
+ClosedHashIndex.build_to_file((line.rstrip("\n") for line in open("vocab.txt")), "vocab.bcl")
 ```
 
 The same perfect hash as `CompactHashIndex` over the same keys, so the ids agree with its
@@ -395,8 +473,14 @@ Reach for it as a token → id map on a hot path where the caller controls the q
 tokenizer over its own vocabulary, a join on a key column the index was built from — and for
 `CompactHashIndex` the moment a stranger can ask.
 
+There is no `vocab[key]`, and that is the design rather than a gap. The dict spelling raises
+`KeyError` for a key the index does not hold, and this index cannot tell such a key from a
+member: it would return some member's id where the caller expects the error. `CompactHashIndex`
+has `[]`, `in` and `get`, and its fingerprints are what let it raise.
+
 ## `DictIndex` — ordered, every key stored, 51 % below `StringIndex`
 
+<!-- fence setup: words_list = ["apple", "banana", "cherry"]; sorted_words = sorted(words_list); path_list = ["/usr/lib", "/usr/share"]; open("words.txt", "w").write("apple\nbanana\n") -->
 ```python
 from lexindex import DictIndex
 
@@ -420,6 +504,7 @@ words.keys_of(range(lo, hi))       # ["apple", "apricot"] -- the keys alone, and
 words.range("apricot", "cherry")   # [("apricot", 1), ("banana", 2)]
 words.successor("az"), words.predecessor("az")   # ("banana", 2), ("apricot", 1)
 list(words)                        # [("apple", 0), ...], lazily
+list(words.iter_after("apricot"))  # [("banana", 2), ("cherry", 3)] -- after a cursor, lazily
 faster = DictIndex(words_list, block=64)    # 2.71 B/key against 2.62; id 257–266 ns against 280–293
 smaller = DictIndex(words_list, block="compact")  # a name for a point on that curve: "fast" is 128
                                                   # keys a block in microblocks of 8, "balanced"
@@ -431,6 +516,8 @@ paths = DictIndex(path_list, block=1024, labels=True)  # also tries a dictionary
                                             # 9.28 -> 8.50 B/key, URLs and titles 3-4 %; a lookup
                                             # then reads 1.5 labels (+24 % instructions and +15 %
                                             # time on paths). Elsewhere the plain blob, byte for byte
+words = DictIndex.from_sorted(sorted_words, block=64)  # keys already in byte order: the same index,
+                                            # and a key below its predecessor raises ValueError
 words.save("words.bdx")
 # A corpus that does not fit in memory: sorted in runs spilled beside the output, encoded into the
 # file as it goes. Same bytes as the constructor plus save; returns the number of distinct keys.
@@ -512,6 +599,7 @@ from lexindex import DoubleArrayIndex, StringIndex
 words = ["北京", "北京大学", "大学", "大学生"]
 lexicon = DoubleArrayIndex(words)
 lexicon.occurrences("北京大学生")  # every (start, end, id) in characters: starts ascending, shortest first
+lexicon.matches("北京大学生")      # [(0, 4, 1)]: the longest key at each start, then on past it
 lexicon.common_prefix("大学生活")  # the keys the text starts with, shortest first: [("大学", 2), ...]
 lexicon.longest_prefix("大学生活")  # ("大学生", 3), or None
 lexicon.id("大学")                 # the key's rank; "大学" in lexicon, lexicon["大学"] and .get(...) too
@@ -525,6 +613,21 @@ lexicon = DoubleArrayIndex.load_mmap("lexicon.bda")   # the slots and the code t
 `occurrences` is what a segmenter asks: jieba builds its DAG from every word starting at each
 position of a sentence, and one call a sentence returns all of them. The empty key, if it was
 built in, is a prefix of every query — `common_prefix` reports it first — but never an occurrence.
+
+`matches` is what a tagger asks: the keys of a gazetteer found in a text, without overlaps. At each
+start the longest key wins, the scan goes on after its end, and a start where no key begins moves
+one character on; the empty key is never a match. With `word_boundary=True` a match must also begin
+and end beside a non-word character or at an edge of the text, and the longest key that does both
+wins: "new york" is found in "new york city" and not in "new yorker". A word character is one
+Rust's `char::is_alphanumeric` admits — the Unicode properties Alphabetic and Numeric — or `_`;
+Python's `str.isalnum` differs on a few combining marks. No case is folded: build over
+`k.casefold()` and match `text.casefold()`, and where folding changes a text's length (`"ß"` →
+`"ss"`) the offsets are the folded text's. Both indexes walk from each start rather than run an
+Aho-Corasick automaton, so the worst case is the text's length times the longest key's, reached by
+a text that keeps almost matching a long key; `StringIndex` and `DoubleArrayIndex` answer it
+alike, the double array a load a character. In Rust it is `for_each_match(text,
+MatchBoundary::Word, f)`, in byte offsets. Not offered: `DictIndex` (it has `longest_prefix`), the
+C ABI, the Polars plugin and the command line.
 
 It answers these queries and `id`, and nothing else: no `key(id)`, no `prefix`, no iteration — keep
 the key list, or build a `StringIndex` or `DictIndex` over the same keys, whose ids are the same.
@@ -545,7 +648,7 @@ across the seven:
 | `DictIndex` | two ids | `None`, exact | any loader | yes | yes |
 | `PerfectHashIndex` | two ids, from the stored keys if their hashes tie | `None`, exact | any loader | yes | yes |
 | `PerfectHashIndex`, sorted ids | two ids, which are their ranks | `None`, exact | any loader | opens it; no build | not yet |
-| `DoubleArrayIndex` | two ids | `None`, exact | any loader | no | no |
+| `DoubleArrayIndex` | two ids | `None`, exact | any loader | no | yes |
 | `HashedDictIndex` | two ids: the build refuses a pair equal in both hashes | `None`, or a rank at `2^-bits`; exact in `id` at zero bits | any loader | yes | yes |
 | `CompactHashIndex` | two ids, **one** if equal in both hashes | `None`, or an id at `2^-bits` | any loader | yes | yes |
 | `ClosedHashIndex` | two ids, **one** if equal in both hashes | some member's id | any loader | yes | yes |
@@ -563,12 +666,38 @@ cryptographic and carries no proof ([the design notes](design.md#compacthashinde
 chooses the keys you build over, use an index from the first five rows. `plan` and
 the `lexindex` command leave the last two out unless told the vocabulary is closed.
 
+## What each front end offers
+
+Python offers what Rust does, index by index: the build, the streamed build to a file, `save`,
+`load`, `load_mmap`, the untrusted load, `id`, many ids in one call, `key` and the prefix family,
+wherever the Rust index has them. The other three front ends offer less, by design. Each cell
+below names what it offers, and what a cell does not name is **not offered**:
+
+| | C ABI | command line | Polars plugin |
+|---|---|---|---|
+| `StringIndex` | build, save, open, `id`, many ids, `key`; **not offered**: the streamed build, `load_mmap`, the prefix family | `build`, `dump` | `id`, `contains`, `key` |
+| `DictIndex` | build at the default block, save, open, `id`, many ids, `key`; **not offered**: another block or layout, the streamed build, `load_mmap`, the prefix family | `build` (`--block`, `--labels`), `dump` | `id`, `contains`, `key` |
+| `DoubleArrayIndex` | **not offered** | `build`; **not offered**: `dump` | `id`, `contains` |
+| `PerfectHashIndex` | build without fingerprints, save, open, `id`, many ids, `key`; **not offered**: fingerprints at build, the streamed build, `load_mmap` | `build`, `dump` | `id`, `id_unchecked`, `contains`, `key` |
+| `CompactHashIndex` | build at 8 fingerprint bits, save, open, `id`, many ids; **not offered**: another width, the streamed build, `load_mmap`, byte keys | `build`; it stores no key to `dump` | `id`, `id_unchecked`, `contains` |
+| `ClosedHashIndex` | build, save, open, `id`, many ids; **not offered**: the streamed build, byte keys | `build`; it stores no key to `dump` | `id`, `id_unchecked` |
+| `HashedDictIndex` | build at 8 fingerprint bits over the default block, save, open, `id`, many ids, `key`; **not offered**: `load_mmap` | `build`, `dump` | `id`, `id_unchecked`, `contains`, `key` |
+| `Overlay` | **not offered** | `dump` over a `StringIndex` or `PerfectHashIndex` base | **not offered** |
+| `plan`, `inspect` | the kind of an open index (`lexindex_index_kind`); **not offered**: `plan`, `inspect` | `plan`, `inspect` | **not offered** |
+
+Across a whole column, **not offered**: a lookup on the command line, which plans, builds,
+inspects and dumps; `load_mmap` in the C ABI and the plugin, which both read the whole file; and
+a prefix, range or common-prefix expression in the plugin. Where the plugin does not offer an
+expression for a kind — `key` on the three with no reverse lookup, `contains` on `ClosedHashIndex`,
+`id_unchecked` on the three that search — it raises `ComputeError` and names the kind.
+
 ## `Overlay` — edits without a rebuild
 
 Every index is built once from the whole key set, so adding a single key has always meant
 rebuilding for the whole corpus. An overlay wraps one with the keys added since and the ids retired
 from it. The base is shared, not copied: it stays usable, and several overlays can sit on one index.
 
+<!-- fence setup: from lexindex import PerfectHashIndex; PerfectHashIndex(["typo", "word"]).save("vocab.bmp") -->
 ```python
 from lexindex import Overlay, PerfectHashIndex
 
@@ -587,6 +716,7 @@ n = back.compact_to_file("vocab2.bmp")               # the same rebuilt base, st
 A table indexed by id has to move with the keys. `compact_with_remap` is what makes that one step
 rather than a re-derivation from the keys:
 
+<!-- fence setup: import numpy as np; payload = np.arange(2 * ov.id_space()).reshape(-1, 2) -->
 ```python
 import numpy as np
 
@@ -637,6 +767,7 @@ cannot mislead it. An id at or above `id_space()`, or one already retired, is
 or `array` rather than for a loop, `ids_of_bytes` skips that: it returns the same answers packed as
 native-endian fixed-width items, and `np.frombuffer` shares the memory instead of copying it.
 
+<!-- fence setup: probes = ["apple", "nope"] -->
 ```python
 import numpy as np
 
@@ -657,6 +788,7 @@ C-contiguous buffer of `ID_DTYPE` items will do; a read-only, strided or wrongly
 `BufferError`, and one shorter than `keys` raises `ValueError`. The first `len(keys)` items are
 written and the rest are left as they were.
 
+<!-- fence setup: batch, batches, consume = 2, [["apple", "nope"]], len -->
 ```python
 out = np.empty(batch, dtype=idx.ID_DTYPE)    # allocate once
 for probes in batches:                       # each of exactly `batch` keys
@@ -719,6 +851,7 @@ Keys are strings, and a sequence of token ids is one without any conversion of n
 is a string of n characters. A vocabulary that reaches the surrogate range (Llama 3's 128 256)
 moves the ids from U+D800 up past it:
 
+<!-- fence setup: ids = list(range(100)) -->
 ```python
 def scalar(token: int) -> str:
     # ids below 0xD800 map to themselves, the rest to 0xE000 and up: 1 112 064 ids in all
@@ -748,7 +881,7 @@ outnumber the true ones on a 2 M-token slice, and the example uses 16.
 ```rust
 use lexindex::{
     ClosedHashIndex, CompactHashIndex, DictIndex, DoubleArrayIndex, HashedDictIndex,
-    PerfectHashIndex, StringIndex,
+    MatchBoundary, PerfectHashIndex, StringIndex,
 };
 
 fn main() -> Result<(), lexindex::IndexError> {
@@ -780,6 +913,8 @@ fn main() -> Result<(), lexindex::IndexError> {
 
     let closed = ClosedHashIndex::build(["GET", "POST", "PUT"])?; // the perfect hash alone, ~0.24 B/key
     assert_eq!(closed.id("POST"), tiny.id_unchecked("POST")); // same hash, same ids; no membership
+    let tokens = ClosedHashIndex::build_bytes([&b"\xe4\xb8"[..], b"\xff"])?; // any bytes: the keyless two
+    assert_eq!(tokens.ids_of_bytes(&[b"\xff"]), [tokens.id_bytes(b"\xff")]);
 
     let words = DictIndex::build(["apple", "apricot", "banana"])?; // ordered, keys stored, ~2.62 B/key
     assert_eq!((words.id("banana"), words.key(0).as_deref()), (Some(2), Some("apple")));
@@ -796,6 +931,9 @@ fn main() -> Result<(), lexindex::IndexError> {
     let mut words = Vec::new(); // every key in the text: (start, end) in bytes, and the key's rank
     lexicon.for_each_occurrence("北京大学生", |start, end, id| words.push((start, end, id)));
     assert_eq!(words, [(0, 6, 0), (0, 12, 1), (6, 12, 2), (6, 15, 3)]);
+    words.clear(); // the longest key at each start, then on past it: no overlaps
+    lexicon.for_each_match("北京大学生", MatchBoundary::Any, |start, end, id| words.push((start, end, id)));
+    assert_eq!(words, [(0, 12, 1)]);
     Ok(())
 }
 ```
@@ -890,8 +1028,10 @@ fits in one run — 296 MB against 1 205, 19 s against 24 — and the blobs are 
 
 Cargo features: `mph` (default) adds `PerfectHashIndex`, `CompactHashIndex`, `ClosedHashIndex` and
 `HashedDictIndex`; `mmap` (default) adds `load_mmap`; `--no-default-features` is an `fst`-only build
-(`StringIndex`, `DictIndex`, `DoubleArrayIndex` and `Overlay`, no extra dependencies). All of them compile for 32-bit targets,
-`wasm32-unknown-unknown` included — leave `mmap` off there, since there is nothing to memory-map.
+(`StringIndex`, `DictIndex`, `DoubleArrayIndex` and `Overlay`, no extra dependencies). CI
+type-checks the default features and the `fst`-only set for 32-bit x86, and the `fst`-only set and
+`mph` alone for `wasm32-unknown-unknown` — leave `mmap` off there, since there is nothing to
+memory-map. Nothing runs on either target in CI, and `python` and `capi` are not checked there.
 
 ### Editing without a rebuild — `Overlay`
 
@@ -984,6 +1124,10 @@ time and keeps a portable path beside it: AVX2 for the double array's placer and
 check, `popcnt` for the perfect
 hash's remap of the keys its first level bumped. A build whose
 `target-cpu` has the feature compiles that check to a constant.
+
+The batch lookups prefetch the lines their next keys will read: `_mm_prefetch` on x86-64 and
+`prfm` on aarch64, both part of the baseline. Every other architecture — 32-bit x86, wasm32, s390x
+and the rest — prefetches nothing; its batches answer the same and wait on each miss in turn.
 
 Profile-guided optimisation is yours to run, with `cargo-pgo` and a workload of the operations your
 program serves. On lexindex's harness, a workload of twelve runs over five of the indexes took
@@ -1294,10 +1438,13 @@ never standard input, which cannot be rewound -- `build` feeds the file straight
 builders, and what stays in memory is the index being made rather than the keys. `auto` (the
 default) does it past a quarter of what `/proc/meminfo` says is available, `always` and `never`
 force it either way, and a size (`1000`, `512M`, `4G`) sets the threshold. On a 925 MB, 7 343 721-line
-path list the peak resident set falls from 1.34 to 0.28 GB for `string`, 1.42 to 0.26 for `dict`,
-1.29 to 0.15 for `compact` and `closed`, and 2.96 to 0.97 for `perfect` -- whose own blob is 935 MB,
-so it is the one index that cannot end below the file it was built from. **The blobs are byte for
-byte the ones the in-memory build writes**, so this is a memory setting and never a format.
+path list the peak resident set falls from 1 374 to 293 MiB for `string`, 1 595 to 297 for `dict`,
+1 324 to 163 for `compact`, 1 326 to 162 for `closed`, and 3 250 to 1 001 for `perfect` -- whose own
+blob is 935 MB, so it is the one index that cannot end below the file it was built from
+([`build-stream-rss-2026-11-15-arz-18f4103.txt`](https://github.com/ilgrad/lexindex/blob/main/bench/results/build-stream-rss-2026-11-15-arz-18f4103.txt)).
+**For the first four the blobs are byte for byte the ones the in-memory build writes**, so this is
+a memory setting and never a format. A streamed `perfect` keeps the blocked key arena where the
+in-memory build may merge it -- 849 MB here -- so it gives the same ids in other bytes.
 `--index auto` streams too, since `plan_file` prices the file without holding it either: the
 ladder is printed from the streamed plan and the winner is then built the same way. What is still
 read in is standard input, and a kind with no streaming build in the current feature set — `build`

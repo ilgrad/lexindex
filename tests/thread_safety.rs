@@ -18,12 +18,49 @@ fn index_types_are_send_and_sync() {
     assert_send_sync::<StringIndex>();
     assert_send_sync::<lexindex::DictIndex>();
     assert_send_sync::<lexindex::DoubleArrayIndex>();
+    assert_send_sync::<lexindex::Overlay<StringIndex>>();
     #[cfg(feature = "mph")]
     {
         assert_send_sync::<lexindex::CompactHashIndex>();
         assert_send_sync::<lexindex::PerfectHashIndex>();
         assert_send_sync::<lexindex::HashedDictIndex>();
+        assert_send_sync::<lexindex::ClosedHashIndex>();
+        assert_send_sync::<lexindex::Overlay<lexindex::PerfectHashIndex>>();
+        assert_send_sync::<lexindex::Overlay<lexindex::CompactHashIndex>>();
     }
+}
+
+/// The one index with state a reader fills: `route_microblocks` derives its words into a
+/// `OnceLock` through `&self`, while other threads look keys up through the same index, some
+/// before the words are in and some after. Every answer must be right either way, and every
+/// thread that asks for the words must be told the same size.
+#[test]
+fn a_dictionary_routed_while_it_is_read_answers_every_lookup() {
+    let keys: Vec<String> = (0..600).map(|i| format!("route-{i:04}")).collect();
+    let idx = Arc::new(lexindex::DictIndex::build_with_block(&keys, 64).unwrap());
+    let start = Arc::new(std::sync::Barrier::new(8));
+    let readers: Vec<_> = (0..8)
+        .map(|t| {
+            let (idx, keys, start) = (Arc::clone(&idx), keys.clone(), Arc::clone(&start));
+            thread::spawn(move || {
+                start.wait();
+                let words = (t % 2 == 0).then(|| idx.route_microblocks());
+                for (rank, key) in keys.iter().enumerate().skip(t).step_by(8) {
+                    assert_eq!(idx.id(key), Some(rank as u64), "{key}");
+                    assert_eq!(idx.id(&format!("{key}!")), None, "{key}!");
+                }
+                words
+            })
+        })
+        .collect();
+    let words: Vec<usize> = readers
+        .into_iter()
+        .filter_map(|r| r.join().unwrap())
+        .collect();
+    assert_eq!(words.len(), 4);
+    assert!(words[0] > 0, "nothing to route at this block");
+    assert!(words.iter().all(|&w| w == words[0]));
+    assert_eq!(idx.route_microblocks(), words[0]);
 }
 
 /// The guarantee in use: one shared index, many threads, every lookup still correct. A compile-time

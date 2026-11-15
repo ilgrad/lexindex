@@ -82,14 +82,14 @@ jobs:
   # The release workflow ships wheels for Windows and macOS, so their platform-specific code paths
   # — `save`'s rename-over-existing and permission handling, mmap — deserve a test run, not just a
   # cross-build. Tests only: fmt/clippy/audit/coverage are platform-independent and stay on the
-  # Linux job above.
+  # Linux job above. aarch64 Linux too: its wheels ship, and no test ran there.
   rust-platforms:
     name: rust test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-15]
+        os: [windows-latest, macos-15, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master
@@ -188,6 +188,37 @@ jobs:
           uv run --python ${{ matrix.python-version }} --with mypy --with "$wheel" \
             python -m mypy.stubtest lexindex
 
+  # The bindings' tests on the two other platforms the wheels ship for: paths, file replacement,
+  # memory maps and process spawning differ there, and `python-test` above runs on Linux only.
+  # One interpreter each; the version matrix stays on Linux.
+  python-platforms:
+    name: python (pytest · ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: false
+      - name: build abi3 wheel
+        run: uv run --python 3.13 --with maturin maturin build --release --out dist
+      - name: pytest
+        shell: bash
+        env:
+          LEXINDEX_REQUIRE_NUMPY: "1"
+        run: |
+          wheels=(dist/*.whl)
+          wheel="${wheels[0]}"
+          uv run --python 3.13 --with pytest --with numpy --with pyarrow --with "$wheel" \
+            pytest tests/test_python.py -q
+
   # The free-threaded build needs its own wheel: the module declares `Py_MOD_GIL_NOT_USED`, and the
   # abi3 wheel `python-build` produces will not load on a free-threaded interpreter at all. 3.14t has
   # no stable ABI, so its wheel is version-specific; from 3.15 PEP 803's `abi3t` gives one wheel,
@@ -253,6 +284,59 @@ jobs:
   # not `test`: there is no 32-bit runner to execute on, and the property is a compilation one --
   # what a 32-bit target could get wrong at runtime is a `u64 -> usize` truncation, and every one on
   # a load path is a `try_from` that fails identically at any width.
+  # `src/python.rs` is outside the floor in `rust`: the `python` feature is not in that build, and
+  # only the bindings' own tests reach it. They run here against an instrumented `maturin develop`.
+  python-coverage:
+    name: python coverage (src/python.rs, floor 94% lines)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-llvm-cov
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          # `uv.lock` is gitignored, so the cache's dependency glob matches nothing and the
+          # post-step would fail on it; off is exactly the v5 behaviour this job was written for.
+          enable-cache: false
+      - name: pytest over an instrumented build
+        env:
+          LEXINDEX_REQUIRE_NUMPY: "1"
+        run: |
+          set -euo pipefail
+          eval "$(cargo llvm-cov show-env --sh)"
+          cargo llvm-cov clean --workspace
+          uv venv --python 3.13
+          export VIRTUAL_ENV=$PWD/.venv
+          uv pip install maturin pytest numpy pyarrow
+          .venv/bin/maturin develop --uv
+          .venv/bin/python -m pytest tests/test_python.py -q
+          cargo llvm-cov report --lcov --output-path python.lcov
+      - name: src/python.rs line floor (94%)
+        run: |
+          python3 - <<'EOF'
+          import sys
+
+          found, lines, hit = False, 0, 0
+          with open("python.lcov", encoding="utf-8") as lcov:
+              for line in lcov:
+                  if line.startswith("SF:"):
+                      found = line.rstrip().endswith("/src/python.rs")
+                  elif found and line.startswith("LF:"):
+                      lines = int(line[3:])
+                  elif found and line.startswith("LH:"):
+                      hit = int(line[3:])
+          if not lines:
+              sys.exit("src/python.rs is not in the report")
+          print(f"src/python.rs: {hit} of {lines} lines, {100 * hit / lines:.2f} %")
+          sys.exit(100 * hit < 94 * lines)
+          EOF
+
   capi:
     name: c abi (header in sync · clippy · test · a C caller)
     runs-on: ubuntu-latest
@@ -290,7 +374,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master
         with:
           toolchain: stable
-          targets: i686-unknown-linux-gnu, wasm32-unknown-unknown
+          targets: i686-unknown-linux-gnu, wasm32-unknown-unknown, wasm32-wasip1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: check (fst-only, i686)
         run: cargo check --no-default-features --target i686-unknown-linux-gnu
@@ -302,6 +386,16 @@ jobs:
       # half anyway -- it is the one that was 64-bit-only.
       - name: check (mph, wasm32)
         run: cargo check --no-default-features --features mph --target wasm32-unknown-unknown
+      # A check is not a run. These tests run on wasm32 under Node's WASI, which every hosted
+      # runner has: they build on one thread (wasm32-wasip1 spawns none) and read their blobs from
+      # `tests/data`, which the runner script opens to the guest.
+      - name: test (fst-only, wasm32-wasip1 under Node)
+        env:
+          CARGO_TARGET_WASM32_WASIP1_RUNNER: node ${{ github.workspace }}/.github/scripts/wasi-run.mjs
+        run: |
+          cargo test --no-default-features --target wasm32-wasip1 --lib -- blob:: subsequence::
+          cargo test --no-default-features --target wasm32-wasip1 --test golden -- \
+            the_double_array_blob_is_byte_identical_to_a_fresh_build_and_answers_every_key
 
   # Catches an *API* break that the version number does not admit to. It cannot catch the kind of
   # break 1.0 actually is -- refusing every pre-1.0 blob is a change in what the bytes mean, and the

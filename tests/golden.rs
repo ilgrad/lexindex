@@ -689,6 +689,21 @@ mod mph {
 /// magic now, one branch in, which is exactly the failure this test exists to catch — and it did not
 /// catch it, because nothing in CI built the `fuzzing` feature. Both are fixed here: the seeds are
 /// current, and `ci.yml` runs this test.
+/// The bounds a random mutation of the hash blobs almost never reaches: each remap entry set to a
+/// boundary value in turn, and every field overwritten with one. Each copy is refused, or answers
+/// inside `[0, n)`, never a panic.
+#[cfg(all(feature = "fuzzing", feature = "mph"))]
+#[test]
+fn a_remap_entry_or_a_field_at_a_boundary_is_refused_or_stays_in_the_image() {
+    let remapped: Vec<String> = (0..2000).map(|i| format!("boundary-{i}")).collect();
+    let small: Vec<String> = (0..24).map(|i| format!("k{i}")).collect();
+    let runs = lexindex::fuzzing::hash_boundaries(&remapped, &small);
+    for (kind, (remaps, overwrites)) in ["perfect", "compact", "closed"].iter().zip(runs) {
+        assert!(remaps > 0, "{kind}: the build has no remap entry to set");
+        assert!(overwrites > 0, "{kind}");
+    }
+}
+
 #[cfg(all(feature = "fuzzing", feature = "mph"))]
 #[test]
 fn the_fuzz_shims_accept_a_real_blob() {
@@ -764,6 +779,24 @@ fn the_fuzz_shims_accept_a_real_blob() {
     assert!(lexindex::fuzzing::parse_compact_frame(&blob, true));
     let blob = std::fs::read(data("golden-5.0.0-closed.bcl")).unwrap();
     assert!(lexindex::fuzzing::parse_closed_frame(&blob));
+
+    // The three hash blobs loaded and queried by their targets, every perfect-hash layout among
+    // them, and each refused by the others' shims.
+    for name in [
+        "golden-5.0.0-perfect.bmp",
+        "golden-5.0.0-perfect-fp.bmp",
+        "golden-5.0.0-perfect-overflow.bmp",
+        "golden-5.0.0-perfect-merged.bmp",
+        "golden-5.0.0-perfect-merged-fp.bmp",
+    ] {
+        let blob = std::fs::read(data(name)).unwrap();
+        assert!(lexindex::fuzzing::load_perfect(&blob), "{name}");
+    }
+    assert!(lexindex::fuzzing::load_compact(&compact));
+    assert!(lexindex::fuzzing::load_closed(&blob));
+    assert!(!lexindex::fuzzing::load_perfect(&compact));
+    assert!(!lexindex::fuzzing::load_compact(&perfect));
+    assert!(!lexindex::fuzzing::load_closed(&perfect));
 
     // The closed index's blob, through its own target; the other hash blobs are refused at the
     // magic, and its blob at theirs.
@@ -865,6 +898,29 @@ fn the_fuzz_shims_accept_a_real_blob() {
     }
     assert!(!lexindex::fuzzing::parse_mphf(&compact));
     assert!(!lexindex::fuzzing::parse_mphf(&perfect));
+}
+
+/// The build target reads the same seeds as keys, one a line, after a byte of options and up to
+/// 4 KiB: every file spells some key set, and `golden-keys.txt` is a real one, the lines of its
+/// first 4 KiB, here under each of the four families the top two bits of that byte pick. A seed
+/// the oracle disagrees with fails here before a fuzzer reports it.
+#[cfg(all(feature = "fuzzing", feature = "mph"))]
+#[test]
+fn the_build_target_holds_every_seed_to_its_oracle() {
+    let dir = data("");
+    let mut seeds = 0;
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+        assert!(lexindex::fuzzing::build_differential(&bytes) > 0);
+        seeds += 1;
+    }
+    assert!(seeds > 60, "{seeds} seeds in {}", dir.display());
+    let mut golden = std::fs::read(data("golden-keys.txt")).unwrap();
+    let lines = golden[1..4096].iter().filter(|&&b| b == b'\n').count() + 1;
+    for family in [0x00, 0x40, 0x80, 0xc0] {
+        golden[0] = family;
+        assert_eq!(lexindex::fuzzing::build_differential(&golden), lines);
+    }
 }
 
 /// The overlay format `0.12.0` published, and the one `1.0` writes. Their base is a `StringIndex`,
@@ -1697,6 +1753,25 @@ fn the_pinned_tiered_blob_answers_every_key_through_the_phrase_codec() {
     let mut sorted = walked.clone();
     sorted.sort();
     assert_eq!(walked, sorted, "the walk is not in key order");
+}
+
+/// The pinned labelled and character-coded blobs, read back from the blob alone. The tests that pin
+/// them build each one fresh first, which is most of their cost; this one is small enough for Miri,
+/// the only check on what the two decoders write into a key's spare capacity before they set its
+/// length.
+#[test]
+fn the_labelled_and_coded_blobs_read_back_without_a_build() {
+    for name in [
+        "golden-5.0.0-dict-labels.bdx",
+        "golden-5.0.0-dict-coded.bdx",
+    ] {
+        let idx = lexindex::DictIndex::load(data(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        for rank in (0..idx.len() as u64).step_by(if cfg!(miri) { 97 } else { 1 }) {
+            let key = idx.key(rank).unwrap_or_else(|| panic!("{name}: {rank}"));
+            assert_eq!(idx.id(&key), Some(rank), "{name}: {key:?}");
+        }
+        assert_eq!(idx.key(idx.len() as u64), None, "{name}");
+    }
 }
 
 /// `panicking-4.5.0-dict-route.bdx` is libFuzzer's, from the `parse_dict` target's daily run on

@@ -46,6 +46,7 @@ pub(crate) struct SharedBytes {
 // SAFETY: the bytes behind `ptr` are `src`'s — an immutable heap buffer or a read-only map, both
 // `Send + Sync` — and are only ever read through the pointer.
 unsafe impl Send for SharedBytes {}
+// SAFETY: as for `Send`: shared references only ever read the bytes, which nothing writes.
 unsafe impl Sync for SharedBytes {}
 
 impl SharedBytes {
@@ -139,7 +140,8 @@ impl std::fmt::Debug for SharedBytes {
     }
 }
 
-/// Best-effort prefetch of the cache line holding `data[i]`; no-op off x86_64 or out of range.
+/// Best-effort prefetch of the cache line holding `data[i]` into L1 on x86_64 and aarch64; a no-op
+/// on every other architecture, or out of range.
 #[inline(always)]
 pub(crate) fn prefetch_byte(data: &[u8], i: usize) {
     prefetch(data, i);
@@ -164,7 +166,9 @@ pub(crate) fn prefetch_unchecked<T>(data: &[T], i: usize) {
             data.as_ptr().wrapping_add(i).cast(),
         )
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    prfm(data.as_ptr().wrapping_add(i).cast());
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let _ = (data, i);
 }
 
@@ -189,8 +193,33 @@ pub(crate) fn prefetch<T>(data: &[T], i: usize) {
             )
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    if i < data.len() {
+        prfm(data.as_ptr().wrapping_add(i).cast());
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let _ = (data, i);
+}
+
+/// `prfm pldl1keep`, the aarch64 counterpart of `_mm_prefetch` with `_MM_HINT_T0`, through `asm!`
+/// since `core::arch::aarch64::_prefetch` is not stable.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+#[expect(
+    clippy::pointers_in_nomem_asm_block,
+    reason = "a prefetch is a hint that reads nothing the program can observe, which is what `nomem` \
+              states; `readonly` would also keep earlier stores from sinking past it"
+)]
+fn prfm(p: *const u8) {
+    // SAFETY: `prfm` is a hint: it neither faults nor reads or writes memory the program can see,
+    // whatever the address, so `nomem` holds and no pointer validity is needed.
+    unsafe {
+        std::arch::asm!(
+            "prfm pldl1keep, [{p}]",
+            p = in(reg) p,
+            options(nomem, nostack, preserves_flags)
+        )
+    }
 }
 
 // Process-wide temp-name counter (module scope so a test can predict the next name); keeps two
@@ -324,6 +353,39 @@ pub(crate) const REFUSED_BCH8: &str = "compact-hash: blob written by lexindex 4.
 pub(crate) const REFUSED_BCL2: &str = "closed-hash: blob written by lexindex 4.x, keyed on a hash \
      this version no longer computes; it stores no keys, so `lexindex dump` cannot convert it - \
      rebuild the index from the corpus it was built from, and expect new ids";
+
+/// `blob` with a `u32` written at every byte position in turn, each of the values a length or an
+/// offset field sits next to -- 0, n - 1, n, n + 1, `u32::MAX`, the blob's length -- and each copy
+/// handed to `load`; how many copies were. Every field of the format is among the positions.
+#[cfg(feature = "fuzzing")]
+pub(crate) fn fuzz_overwrites(blob: &[u8], n: usize, load: impl Fn(&[u8]) -> bool) -> usize {
+    let n = u32::try_from(n).expect("a small key set");
+    let len = u32::try_from(blob.len()).expect("a small blob");
+    let mut copies = 0;
+    for at in 0..blob.len().saturating_sub(3) {
+        for v in [0, n.saturating_sub(1), n, n + 1, u32::MAX, len] {
+            let mut copy = blob.to_vec();
+            copy[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            load(&copy);
+            copies += 1;
+        }
+    }
+    copies
+}
+
+/// What the hash indexes' fuzz shims ask a loaded blob: the empty key, a NUL, a character past the
+/// Basic Multilingual Plane, a long key, and the numbers below 1 024 spelled out, so that the
+/// lookups land on most slots of a table of a thousand, the remapped ones among them.
+#[cfg(feature = "fuzzing")]
+pub(crate) fn fuzz_probes() -> Vec<String> {
+    let mut probes: Vec<String> = ["", "\0", "a", "\u{10FFFF}", "key-0001"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    probes.push("x".repeat(300));
+    probes.extend((0..1024).map(|i| i.to_string()));
+    probes
+}
 
 /// FNV-1a over the bytes, then a splitmix64 finalizer for avalanche. Used as the 32-bit integrity
 /// check (its low half) of every lexindex-owned blob header, so an accidentally corrupted length or

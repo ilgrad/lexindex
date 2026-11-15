@@ -68,6 +68,7 @@ wrote words.bdx: DictIndex over 479823 keys, 1200371 bytes (2.50 B/key)
 
 The same build from Python writes the same bytes:
 
+<!-- fence setup: open("keys.txt", "w", encoding="utf-8").write("apple\nbanana\ncherry\nindex\nlexical\nlexicon\n") -->
 ```python
 import lexindex
 
@@ -97,6 +98,7 @@ arena_bytes: 1168173
 `load_mmap` maps the file rather than reading it, so it is ready at once, and processes that map
 the same file share its pages:
 
+<!-- fence setup: import shutil; shutil.copy("words-py.bdx", "words.bdx") -->
 ```python
 import lexindex
 

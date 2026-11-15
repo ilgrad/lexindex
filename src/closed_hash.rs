@@ -75,6 +75,35 @@ impl ClosedHashIndex {
         Self::build_from_pairs(pairs)
     }
 
+    /// [`build`](Self::build) over keys of any bytes, UTF-8 or not: byte-level tokens, digests,
+    /// keys in a legacy encoding. A key is hashed as its bytes, and a `&str` key hashes as its
+    /// UTF-8, so a key built either way answers either way and the two builds write the same blob.
+    /// The lookups for such keys are [`id_bytes`](Self::id_bytes) and
+    /// [`ids_of_bytes`](Self::ids_of_bytes).
+    ///
+    /// ```
+    /// use lexindex::ClosedHashIndex;
+    /// // A tokenizer's own byte-level vocabulary: every query is one of its tokens.
+    /// let vocab: [&[u8]; 4] = [b" the", b"\xff", b"\xe4\xb8", "中".as_bytes()];
+    /// let idx = ClosedHashIndex::build_bytes(vocab)?;
+    /// let mut ids = idx.ids_of_bytes(&vocab);
+    /// ids.sort();
+    /// assert_eq!(ids, [0, 1, 2, 3]);
+    /// assert_eq!(idx.id("中"), idx.id_bytes("中".as_bytes())); // a str key is its UTF-8 bytes
+    /// # Ok::<(), lexindex::IndexError>(())
+    /// ```
+    pub fn build_bytes<I, B>(items: I) -> Result<Self, IndexError>
+    where
+        I: IntoIterator<Item = B>,
+        B: AsRef<[u8]>,
+    {
+        let pairs = items
+            .into_iter()
+            .map(|k| hash_pair_bytes(k.as_ref()))
+            .collect::<Vec<_>>();
+        Self::build_from_pairs(pairs)
+    }
+
     /// [`build`](Self::build) over hashed keys — the streaming entry the Python constructor uses.
     pub(crate) fn build_from_pairs(mut pairs: Vec<(u64, u64)>) -> Result<Self, IndexError> {
         let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
@@ -162,26 +191,57 @@ impl ClosedHashIndex {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
+        Self::build_to_file_with(
+            items.into_iter().map(|s| hash_pair(s.as_ref())),
+            path.as_ref(),
+            || Ok(()),
+            crate::compact_hash::Budget::DEFAULT,
+        )
+    }
+
+    /// [`build_to_file`](Self::build_to_file) over keys of any bytes, as
+    /// [`build_bytes`](Self::build_bytes) is to [`build`](Self::build): the same file for the same
+    /// keys, whichever way they are passed.
+    ///
+    /// ```
+    /// use lexindex::ClosedHashIndex;
+    /// # let dir = std::env::temp_dir().join("lexindex-doc-closed-build-bytes-to-file");
+    /// # std::fs::create_dir_all(&dir).unwrap();
+    /// # let path = dir.join("tokens.bcl");
+    /// let n = ClosedHashIndex::build_to_file_bytes([&b"\xff\xfe"[..], b"ok"], &path)?;
+    /// assert_eq!(n, 2);
+    /// assert!(ClosedHashIndex::load(&path)?.id_bytes(b"\xff\xfe") < 2);
+    /// # std::fs::remove_dir_all(&dir).unwrap();
+    /// # Ok::<(), lexindex::IndexError>(())
+    /// ```
+    pub fn build_to_file_bytes<I, B>(
+        items: I,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<usize, IndexError>
+    where
+        I: IntoIterator<Item = B>,
+        B: AsRef<[u8]>,
+    {
         Self::build_to_file_checked(items, path, || Ok(()))
     }
 
-    /// [`build_to_file`](Self::build_to_file) with a last word from the caller, asked once the
-    /// input has ended — before the merge, so a source that failed does not pay for one — and
-    /// again **inside** the atomic write, before the rename that publishes the file. It exists for
-    /// a source that cannot report failure through its iterator: the Python binding adapts an
+    /// [`build_to_file_bytes`](Self::build_to_file_bytes) with a last word from the caller, asked
+    /// once the input has ended — before the merge, so a source that failed does not pay for one —
+    /// and again **inside** the atomic write, before the rename that publishes the file. It exists
+    /// for a source that cannot report failure through its iterator: the Python binding adapts an
     /// arbitrary iterable, and one that raises halfway simply stops.
-    pub(crate) fn build_to_file_checked<I, S, C>(
+    pub(crate) fn build_to_file_checked<I, B, C>(
         items: I,
         path: impl AsRef<std::path::Path>,
         check: C,
     ) -> Result<usize, IndexError>
     where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
+        I: IntoIterator<Item = B>,
+        B: AsRef<[u8]>,
         C: FnMut() -> Result<(), IndexError>,
     {
         Self::build_to_file_with(
-            items.into_iter().map(|s| hash_pair(s.as_ref())),
+            items.into_iter().map(|k| hash_pair_bytes(k.as_ref())),
             path.as_ref(),
             check,
             crate::compact_hash::Budget::DEFAULT,
@@ -296,9 +356,10 @@ impl ClosedHashIndex {
         self.id_bytes(key.as_bytes())
     }
 
-    /// [`id`](Self::id) over the key's bytes.
+    /// [`id`](Self::id) for a key of any bytes, UTF-8 or not; `id(k)` is `id_bytes(k.as_bytes())`.
+    /// See [`build_bytes`](Self::build_bytes).
     #[inline]
-    pub(crate) fn id_bytes(&self, key: &[u8]) -> u32 {
+    pub fn id_bytes(&self, key: &[u8]) -> u32 {
         if self.side.is_empty() {
             return self.slot_for(hash_key_bytes(key));
         }
@@ -336,6 +397,16 @@ impl ClosedHashIndex {
     /// hash collision takes the per-key path instead.
     pub fn ids_of<S: AsRef<str>>(&self, keys: &[S]) -> Vec<u32> {
         self.ids_of_with(keys.len(), |i| keys[i].as_ref().as_bytes())
+    }
+
+    /// [`ids_of`](Self::ids_of) for keys of any bytes, UTF-8 or not.
+    ///
+    /// The name means byte *keys* here. The Python method of the same name is another thing: it
+    /// takes keys, `str` or `bytes`, and returns the ids packed into one `bytes` buffer. This
+    /// method's Python counterpart is `ids_of`, which takes byte keys as every Python lookup of
+    /// this index does.
+    pub fn ids_of_bytes<B: AsRef<[u8]>>(&self, keys: &[B]) -> Vec<u32> {
+        self.ids_of_with(keys.len(), |i| keys[i].as_ref())
     }
 
     /// [`ids_of`](Self::ids_of) over `n` keys given as bytes by position, for a caller whose keys
@@ -436,6 +507,61 @@ impl ClosedHashIndex {
     #[cfg(feature = "fuzzing")]
     pub(crate) fn fuzz_parse_frame(bytes: &[u8]) -> bool {
         Self::parse_frame(bytes).is_ok()
+    }
+
+    /// Load `bytes` and query what loaded; `true` if it did. The one loader verifies the payload
+    /// checksum, which no mutation keeps, so the bytes are also loaded resealed -- both checksums
+    /// recomputed, as anyone crafting a blob would -- which is how the perfect hash, its remap and
+    /// the side table meet arbitrary bytes. A crafted blob may answer wrong ids, never ids outside
+    /// `[0, n)`, through `id` and `ids_of`.
+    #[cfg(feature = "fuzzing")]
+    pub(crate) fn fuzz_load_and_query(bytes: &[u8]) -> bool {
+        let checked = Self::from_bytes(bytes).ok();
+        let mut resealed = bytes.to_vec();
+        if resealed.len() >= HEADER {
+            let payload = crate::blob::hash_block(&resealed[HEADER..]);
+            resealed[24..32].copy_from_slice(&payload.to_le_bytes());
+            let check = crate::blob::hash_bytes(&resealed[..CHECKED]) as u32;
+            resealed[CHECKED..HEADER].copy_from_slice(&check.to_le_bytes());
+        }
+        let sealed = Self::from_bytes(&resealed).ok();
+        assert!(
+            checked.is_none() || sealed.is_some(),
+            "a blob that loads loads resealed"
+        );
+        let probes = crate::blob::fuzz_probes();
+        for idx in checked.iter().chain(&sealed) {
+            let n = idx.len();
+            for q in &probes {
+                assert!((idx.id(q) as usize) < n.max(1), "id({q:?})");
+            }
+            assert!(
+                idx.ids_of(&probes)
+                    .iter()
+                    .all(|&id| (id as usize) < n.max(1))
+            );
+        }
+        checked.is_some()
+    }
+
+    /// Every remap entry of a build over `remapped` at each boundary value in turn
+    /// ([`Mphf::with_remap_boundaries`]), written out, and every byte position of a build over
+    /// `small` overwritten with each ([`crate::blob::fuzz_overwrites`]): each copy loaded and
+    /// queried by [`fuzz_load_and_query`](Self::fuzz_load_and_query). How many of each ran.
+    #[cfg(feature = "fuzzing")]
+    pub(crate) fn fuzz_boundaries(remapped: &[String], small: &[String]) -> (usize, usize) {
+        let mut idx = Self::build(remapped).expect("a build");
+        let variants = idx.mph.with_remap_boundaries();
+        let remaps = variants.len();
+        for mph in variants {
+            let kept = std::mem::replace(&mut idx.mph, mph);
+            Self::fuzz_load_and_query(&idx.to_bytes());
+            idx.mph = kept;
+        }
+        let blob = Self::build(small).expect("a build").to_bytes();
+        let overwrites =
+            crate::blob::fuzz_overwrites(&blob, small.len(), Self::fuzz_load_and_query);
+        (remaps, overwrites)
     }
 
     /// The lexindex framing of `bytes`, parsed and bounds-validated — magic, both checksums,
@@ -905,6 +1031,46 @@ mod tests {
                 .to_bytes()
         );
         assert!(ClosedHashIndex::load(&path).unwrap().is_empty());
+        no_scratch_beside(&path);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// A `&str` key is its UTF-8 bytes: the builds over either write one blob, in memory and to a
+    /// file, and every lookup answers alike. Keys that are not UTF-8 build and answer like any
+    /// other.
+    #[test]
+    fn a_str_key_is_its_utf8_bytes_and_any_bytes_are_a_key() {
+        let strs = ["", "the", "中", "中文", "naïve", "🎉"];
+        let bytes: Vec<&[u8]> = strs.iter().map(|s| s.as_bytes()).collect();
+        let from_strs = ClosedHashIndex::build(strs).unwrap();
+        let from_bytes = ClosedHashIndex::build_bytes(&bytes).unwrap();
+        assert_eq!(from_strs.to_bytes(), from_bytes.to_bytes());
+        for s in strs {
+            assert_eq!(from_strs.id(s), from_bytes.id_bytes(s.as_bytes()));
+        }
+        assert_eq!(from_strs.ids_of(&strs), from_bytes.ids_of_bytes(&bytes));
+
+        let mut keys: Vec<Vec<u8>> = bytes.iter().map(|b| b.to_vec()).collect();
+        keys.extend([
+            vec![0x80],
+            "中".as_bytes()[..2].to_vec(),
+            vec![0xFF, 0xFE],
+            vec![0xFF],
+        ]);
+        let idx = ClosedHashIndex::build_bytes(&keys).unwrap();
+        let mut ids = idx.ids_of_bytes(&keys);
+        assert_eq!(
+            ids,
+            keys.iter().map(|k| idx.id_bytes(k)).collect::<Vec<_>>()
+        );
+        ids.sort_unstable();
+        assert_eq!(ids, (0..keys.len() as u32).collect::<Vec<_>>());
+        let path = tmp("bytes.bcl");
+        assert_eq!(
+            ClosedHashIndex::build_to_file_bytes(&keys, &path).unwrap(),
+            keys.len()
+        );
+        assert!(std::fs::read(&path).unwrap() == idx.to_bytes());
         no_scratch_beside(&path);
         std::fs::remove_file(&path).ok();
     }

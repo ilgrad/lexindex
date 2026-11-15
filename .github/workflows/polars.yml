@@ -71,3 +71,11 @@ jobs:
           wheels=()
           for wheel in dist/*.whl; do wheels+=(--with "$wheel"); done
           uv run --python 3.13 --with pytest "${wheels[@]}" pytest polars/tests -q
+      # The root's python job has no plugin, so it skips the pages and the example that import it.
+      - name: the plugin's documentation fences and example
+        run: |
+          set -euo pipefail
+          wheels=()
+          for wheel in dist/*.whl; do wheels+=(--with "$wheel"); done
+          uv run --python 3.13 --with pytest "${wheels[@]}" \
+            pytest tests/test_python.py -q -k "test_every_python_fence or test_the_example_runs"

@@ -538,10 +538,10 @@ impl DictIndex {
     /// Pulls in what a lookup below boundary `l` is about to read, beside the head it reads first:
     /// the block's microblock offsets and its route words. Each has an address known now, but is
     /// read in sequence behind the head compare, whose exit no predictor learns, and the route's
-    /// words behind each other, a bisection over a group of two to five lines. A batch has pulled
-    /// its blocks in already and does not come through here.
+    /// words behind each other, a bisection over a group of two to five lines. A batch calls it for
+    /// every lane beside the block's offset, before any lane reads.
     #[inline(always)]
-    fn prefetch_block(&self, l: usize) {
+    pub(super) fn prefetch_block(&self, l: usize) {
         let per = self.per;
         if l == 0 || per == 1 {
             return;

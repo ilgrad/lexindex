@@ -6,6 +6,7 @@ from `lexindex` itself, so a disagreement is the plugin's and not a hand-written
 
 from __future__ import annotations
 
+import importlib.metadata
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -146,6 +147,26 @@ def test_it_runs_in_a_lazy_plan(blobs):
 def test_the_id_column_is_unsigned_64_bit(blobs):
     out = pl.DataFrame({"k": KEYS}).select(pl.col("k").lexindex.id(blobs["dict"]))
     assert out.schema["k"] == pl.UInt64
+
+
+@pytest.mark.parametrize(("name", "kind"), [("id", "dict"), ("id_unchecked", "hashed")])
+def test_dtype_uint32_gives_the_same_ids_in_half_the_width(blobs, name, kind):
+    frame = pl.DataFrame({"k": [*KEYS, None]})
+    wide = frame.select(getattr(pl.col("k").lexindex, name)(blobs[kind]))["k"]
+    narrow = frame.select(getattr(pl.col("k").lexindex, name)(blobs[kind], dtype=pl.UInt32))["k"]
+    assert narrow.dtype == pl.UInt32
+    assert narrow.to_list() == wide.to_list()
+
+
+def test_a_uint32_id_column_maps_back_to_its_keys(blobs):
+    ids = pl.DataFrame({"k": KEYS}).select(pl.col("k").lexindex.id(blobs["dict"], dtype=pl.UInt32))
+    assert ids.select(pl.col("k").lexindex.key(blobs["dict"]))["k"].to_list() == KEYS
+
+
+@pytest.mark.parametrize("dtype", [pl.Int64, pl.UInt16, pl.String])
+def test_dtype_takes_only_the_two_unsigned_widths(blobs, dtype):
+    with pytest.raises(ValueError, match=r"dtype must be pl\.UInt64 or pl\.UInt32"):
+        pl.col("k").lexindex.id(blobs["dict"], dtype=dtype)
 
 
 def test_a_rebuilt_blob_at_the_same_path_is_picked_up(blobs, tmp_path):
@@ -460,3 +481,7 @@ def test_a_non_string_column_names_its_type(blobs):
     # message is what carries the kind.
     with pytest.raises(pl.exceptions.ComputeError, match="expected a string column, got i64"):
         pl.DataFrame({"k": [1, 2]}).select(pl.col("k").lexindex.id(blobs["dict"]))
+
+
+def test_version_is_the_installed_distributions():
+    assert lexindex_polars.__version__ == importlib.metadata.version("lexindex-polars")

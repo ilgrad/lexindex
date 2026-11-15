@@ -1331,9 +1331,13 @@ impl PerfectHashIndex {
         true
     }
 
-    /// Load `bytes` both ways and query what loaded; `true` if the checked way did. Exists for the
-    /// libFuzzer target in `fuzz/`; see the `lexindex::fuzzing` module. Probes are spelled from the
-    /// blob's own keys as well, so a query reaches the compare, the rank and a run.
+    /// Load `bytes` both ways -- checked, and without the payload checksum as `load_mmap` loads --
+    /// and query what loaded; `true` if the checked way did. The perfect hash, its remap and the
+    /// side table are read past the framing, and a crafted blob may answer wrong ids, never ids
+    /// outside `[0, n)`: every stored key is read back and asked for, beside a fixed set of
+    /// strangers, through `id`, `id_unchecked` and `ids_of`. A `BMPA` blob's ranks and its rank →
+    /// slot table are bounded where these read them, so the keys of a few slots are asked for too
+    /// (a ranked index without key lookup reads back none), and `ids_of` must agree with `id`.
     #[cfg(feature = "fuzzing")]
     pub(crate) fn fuzz_load_and_query(bytes: &[u8]) -> bool {
         let checked = Self::from_bytes(bytes).ok();
@@ -1344,21 +1348,90 @@ impl PerfectHashIndex {
         );
         for idx in checked.iter().chain(&framed) {
             let n = idx.len();
-            let mut probes = vec!["", "a", "zzzz", "\u{0}", "\u{10ffff}"];
+            let mut probes = crate::blob::fuzz_probes();
+            probes.extend((0..n.min(4096)).filter_map(|i| idx.key(i as u32).map(str::to_owned)));
             for slot in [0, n / 2, n.saturating_sub(1)] {
-                probes.extend(idx.arena.get(slot));
+                probes.extend(idx.arena.get(slot).map(str::to_owned));
             }
-            let ids: Vec<Option<u32>> = probes.iter().map(|p| idx.id(p)).collect();
-            for (probe, id) in probes.iter().zip(&ids) {
-                assert!(id.is_none_or(|id| (id as usize) < n), "id({probe:?})");
-                assert!((idx.id_unchecked(probe) as usize) < n.max(1));
+            assert_eq!(idx.key(n as u32), None, "key({n})");
+            let ids: Vec<Option<u32>> = probes.iter().map(|q| idx.id(q)).collect();
+            for (q, id) in probes.iter().zip(&ids) {
+                assert!(id.is_none_or(|id| (id as usize) < n), "id({q:?})");
+                assert!(
+                    (idx.id_unchecked(q) as usize) < n.max(1),
+                    "id_unchecked({q:?})"
+                );
             }
             assert_eq!(idx.ids_of(&probes), ids);
-            for id in [0, n as u32 / 2, n as u32] {
-                let _ = idx.key(id);
-            }
         }
         checked.is_some()
+    }
+
+    /// Every remap entry of a build over `remapped` at each boundary value in turn
+    /// ([`Mphf::with_remap_boundaries`]), written out, and every byte position of a build over
+    /// `small` overwritten with each ([`crate::blob::fuzz_overwrites`]): each copy loaded and
+    /// queried by [`fuzz_load_and_query`](Self::fuzz_load_and_query). How many of each ran.
+    ///
+    /// The overwrites run over three `BMPA` builds of 24 keys as well -- sorted ids with the rank →
+    /// slot table and without it on the own hash, both in a blocked arena, and sorted ids in a
+    /// merged arena with fingerprints -- so a rank in front of a key, a rank inside a merged entry
+    /// and an entry of the table each meet `n - 1`, `n` and `n + 1`. A header's fields sit behind its checksum, so
+    /// each field of a `BMPA` header, the rank width and the flags among them, is set to each value
+    /// with the checksum resealed.
+    #[cfg(feature = "fuzzing")]
+    pub(crate) fn fuzz_boundaries(remapped: &[String], small: &[String]) -> (usize, usize) {
+        let mut idx = Self::build(remapped).expect("a build");
+        let variants = idx
+            .mph
+            .as_ref()
+            .map_or_else(Vec::new, Mphf::with_remap_boundaries);
+        let remaps = variants.len();
+        for mph in variants {
+            let kept = idx.mph.replace(mph);
+            Self::fuzz_load_and_query(&idx.to_bytes().expect("a blob"));
+            idx.mph = kept;
+        }
+        let blob = Self::build(small)
+            .expect("a build")
+            .to_bytes()
+            .expect("a blob");
+        let mut overwrites =
+            crate::blob::fuzz_overwrites(&blob, small.len(), Self::fuzz_load_and_query);
+        // Keys of growing length build a blocked arena, where a rank is the byte in front of its
+        // key; short keys a merged one, where it is a field of the entry. The layout is asserted,
+        // since the build picks whichever is smaller.
+        let blocked: Vec<String> = (0..24)
+            .map(|i| "x".repeat(i + 1) + &i.to_string())
+            .collect();
+        let merged: Vec<String> = (0..24).map(|i| format!("k{i}")).collect();
+        let ranked = PerfectHashOptions::new().with_sorted_ids(true);
+        for (keys, options, layout) in [
+            (&blocked, ranked, 0x11),
+            (
+                &blocked,
+                ranked.with_key_lookup(false).with_hash(HashRevision::Own),
+                0x11,
+            ),
+            (&merged, ranked.with_fingerprints(true), 0x13),
+        ] {
+            let built = Self::build_with_options(keys, options).expect("a build");
+            assert_eq!(built.arena.tag() & 0x3f, layout, "{options:?}");
+            let blob = built.to_bytes().expect("a blob");
+            overwrites +=
+                crate::blob::fuzz_overwrites(&blob, keys.len(), Self::fuzz_load_and_query);
+            let (n, len) = (keys.len() as u64, blob.len() as u64);
+            for (at, width) in [(4, 8), (12, 8), (20, 4), (24, 1), (25, 1), (26, 2)] {
+                for v in [0, n - 1, n, n + 1, u64::MAX, len] {
+                    let mut copy = blob.clone();
+                    copy[at..at + width].copy_from_slice(&v.to_le_bytes()[..width]);
+                    let check = crate::blob::hash_bytes(&copy[..CHECKED_VA]) as u32;
+                    copy[CHECKED_VA..HEADER_VA].copy_from_slice(&check.to_le_bytes());
+                    Self::fuzz_load_and_query(&copy);
+                    overwrites += 1;
+                }
+            }
+        }
+        (remaps, overwrites)
     }
 
     fn parse_frame(blob: &SharedBytes, verify: bool) -> Result<Frame, IndexError> {
@@ -1624,7 +1697,9 @@ impl PerfectHashIndex {
     /// [`build_to_file`](Self::build_to_file) with the fingerprints of
     /// [`build_with_fingerprints`](Self::build_with_fingerprints): the file
     /// `build_with_fingerprints` and [`save`](Self::save) would have written, without holding
-    /// the keys.
+    /// the keys. As for `build_to_file`, that is the same ids and, where the in-memory build keeps a
+    /// blocked arena, the same bytes; where it merges its arena, this file keeps the blocked one
+    /// and is larger.
     #[cfg(feature = "mmap")]
     pub fn build_to_file_with_fingerprints<F, I, S>(
         path: impl AsRef<std::path::Path>,

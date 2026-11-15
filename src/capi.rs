@@ -205,8 +205,8 @@ unsafe fn strs_from<'a>(
     keys.iter()
         .zip(lens)
         .enumerate()
-        // SAFETY: the caller promised `len` readable bytes at each `key`.
         .map(|(i, (&key, &len))| {
+            // SAFETY: the caller promised `len` readable bytes at each `key`.
             unsafe { str_from(key, len) }.map_err(|b| bad(format_args!("key {i}"), b))
         })
         .collect()

@@ -28,7 +28,11 @@ theme:
 markdown_extensions:
   - admonition
   - pymdownx.details
-  - pymdownx.highlight: { anchor_linenums: true }
+  # `ignore` is the fence rustdoc compiles nothing from: the migration guides show the old API in
+  # it, beside the new, and are doctests. Highlighted as the Rust it is.
+  - pymdownx.highlight:
+      anchor_linenums: true
+      extend_pygments_lang: [{ name: ignore, lang: rust }]
   - pymdownx.superfences
   - pymdownx.inlinehilite
   - pymdownx.snippets: { base_path: ["."], check_paths: true }
@@ -52,6 +56,9 @@ nav:
   - Getting started: tutorial.md
   - Usage guide: usage.md
   - Polars plugin: polars.md
+  - Cookbook: cookbook.md
+  - Coming from marisa-trie, datrie or DAWG: from-tries.md
+  - Coming from pyahocorasick or flashtext: from-aho-corasick.md
   - Upgrading to 5.0: migration-5.md
   - Upgrading to 4.0: migration-4.md
   - Design: design.md

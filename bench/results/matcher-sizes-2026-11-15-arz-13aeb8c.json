@@ -1,0 +1,127 @@
+{
+  "table": "matcher-sizes",
+  "environment": {
+    "date": "2026-11-15",
+    "host": "arz",
+    "commit": "13aeb8c",
+    "cpu": "AMD Ryzen 7 5800HS with Radeon Graphics",
+    "cpus": 16,
+    "kernel": "Linux 7.3.3-200.fc44.x86_64",
+    "python": "3.14.8",
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "lexindex": "5.0.0",
+    "loadavg_start": [
+      25.96,
+      29.2,
+      26.9
+    ],
+    "loadavg_end": [
+      23.44,
+      28.4,
+      26.68
+    ]
+  },
+  "competitors": {
+    "pyahocorasick": "2.3.1",
+    "flashtext": "2.7",
+    "lexindex": "5.0.0"
+  },
+  "cells": [
+    {
+      "lexicon": "English words, /usr/share/dict/words",
+      "words": 479823,
+      "structure": "lexindex DoubleArrayIndex",
+      "bytes": 11711854,
+      "bytes_per_word": 24.41,
+      "measure": "serialised blob"
+    },
+    {
+      "lexicon": "English words, /usr/share/dict/words",
+      "words": 479823,
+      "structure": "lexindex StringIndex",
+      "bytes": 2856332,
+      "bytes_per_word": 5.95,
+      "measure": "serialised blob"
+    },
+    {
+      "lexicon": "English words, /usr/share/dict/words",
+      "words": 479823,
+      "structure": "pyahocorasick Automaton",
+      "bytes": 57397112,
+      "bytes_per_word": 119.62,
+      "measure": "get_stats total_size"
+    },
+    {
+      "lexicon": "English words, /usr/share/dict/words",
+      "words": 479823,
+      "structure": "pyahocorasick Automaton, pickled",
+      "bytes": 51657584,
+      "bytes_per_word": 107.66,
+      "measure": "pickle"
+    },
+    {
+      "lexicon": "English words, /usr/share/dict/words",
+      "words": 479823,
+      "structure": "pyahocorasick Automaton",
+      "bytes": 63136932,
+      "bytes_per_word": 131.58,
+      "measure": "Python heap, tracemalloc"
+    },
+    {
+      "lexicon": "English words, /usr/share/dict/words",
+      "words": 479823,
+      "structure": "flashtext KeywordProcessor",
+      "bytes": 266569600,
+      "bytes_per_word": 555.56,
+      "measure": "Python heap, tracemalloc"
+    },
+    {
+      "lexicon": "jieba v0.42.1 dict.txt",
+      "words": 349045,
+      "structure": "lexindex DoubleArrayIndex",
+      "bytes": 5451278,
+      "bytes_per_word": 15.62,
+      "measure": "serialised blob"
+    },
+    {
+      "lexicon": "jieba v0.42.1 dict.txt",
+      "words": 349045,
+      "structure": "lexindex StringIndex",
+      "bytes": 3124743,
+      "bytes_per_word": 8.95,
+      "measure": "serialised blob"
+    },
+    {
+      "lexicon": "jieba v0.42.1 dict.txt",
+      "words": 349045,
+      "structure": "pyahocorasick Automaton",
+      "bytes": 19924552,
+      "bytes_per_word": 57.08,
+      "measure": "get_stats total_size"
+    },
+    {
+      "lexicon": "jieba v0.42.1 dict.txt",
+      "words": 349045,
+      "structure": "pyahocorasick Automaton, pickled",
+      "bytes": 17932248,
+      "bytes_per_word": 51.38,
+      "measure": "pickle"
+    },
+    {
+      "lexicon": "jieba v0.42.1 dict.txt",
+      "words": 349045,
+      "structure": "pyahocorasick Automaton",
+      "bytes": 21917116,
+      "bytes_per_word": 62.79,
+      "measure": "Python heap, tracemalloc"
+    },
+    {
+      "lexicon": "jieba v0.42.1 dict.txt",
+      "words": 349045,
+      "structure": "flashtext KeywordProcessor",
+      "bytes": 127712100,
+      "bytes_per_word": 365.89,
+      "measure": "Python heap, tracemalloc"
+    }
+  ]
+}

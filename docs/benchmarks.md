@@ -47,7 +47,7 @@ time changed after them.
 | Serialised size on real English words | 2 | 2026-11-05 (main after 4.5.3) | 2026-11-05 (main after 4.5.3) |
 | Against other Rust string indexes | 2 | 2026-10-31 (main after 4.5.3) | 2026-11-05 (main after 4.5.3) |
 | Which one to pick, and how much the corpus decides it | 1 | 2026-09-19 (main after 3.0.0) | 2026-09-19 (main after 3.0.0) |
-| Where lexindex loses | 0 | — | — |
+| Where lexindex loses | 2 | 2026-11-05 (main after 4.5.3) | 2026-11-05 (main after 4.5.3) |
 | The corpus set | 0 | — | — |
 | Every structure over the whole set | 11 | 2026-09-20 (main after 3.0.0) | 2026-11-05 (main after 4.5.3) |
 | Lookup speed from Python, against `dict` and `marisa-trie` | 1 | 2026-11-05 (main after 4.5.3) | 2026-11-05 (main after 4.5.3) |
@@ -316,13 +316,56 @@ So, in decision order:
 
 Every loss measured so far, in one place; each line links to the section that measured it.
 
-- **Exact `id` against XCDAT 15.** At a million keys lexindex's fastest exact search over sorted ids
-  is behind on six corpora of thirteen, by 1.20–1.41×. It is within 3 % either way on `words`, `paths`,
-  `uuid` and `titles-ru`, and ahead on `numeric`, `dna` and `urls`
-  ([measured](#the-research-frontier-measured)). At ten million keys `opaque` is 1.35× behind, 425 ns
-  against 316, and the other five corpora are ahead. `HashedDictIndex` is 4.0–8.6× faster than XCDAT in a free loop and
-  1.7–3.7× when each lookup waits on the last, through `id_unchecked`, which takes a key's membership
-  on trust, so it is not an exact search ([against XCDAT](#hasheddictindex-against-xcdat)).
+Against the research frontier, the four columns of [the scoreboard](#the-scoreboard): on each
+corpus, lexindex's best row that answers the column against the best row from elsewhere, level when
+the two are within 3 % either way. At a million keys:
+
+<!-- table: scoreboard bench/results/frontier-1m-2026-11-05-arz-ea82db8.json view=summary -->
+- **Bytes a key**: smaller on all 13.
+- **`id`, any contract**: faster on all 13.
+- **Exact `id`, ids by rank**: faster on 3 (`dna-1000000`, `numeric-1000000`, `urls-1000000`); within 3 % on 4 (`words-full`, `paths-1000000`, `titles-ru-1000000`, `uuid-1000000`); slower on 6 (`domains-1000000`, `idents-1000000`, `opaque-1000000`, `pypi-full`, `titles-en-1000000`, `titles-zh-1000000`), by 1.20–1.41×.
+- **Build**: faster on all 13.
+<!-- /table -->
+
+<sub>[`frontier-1m-2026-11-05-arz-ea82db8.json`](https://github.com/ilgrad/lexindex/blob/main/bench/results/frontier-1m-2026-11-05-arz-ea82db8.json).</sub>
+
+<!-- table: scoreboard bench/results/frontier-1m-2026-11-05-arz-ea82db8.json view=losses -->
+| column | corpus | best from elsewhere | lexindex's best | ratio | verdict |
+|---|---|---|---|---:|---|
+| exact `id`, ids by rank | `domains-1000000` | XCDAT 15, 146 ns | Dict 128/8 routed, 196 ns | 1.34× | lost |
+| exact `id`, ids by rank | `idents-1000000` | XCDAT 15, 194 ns | StringIndex, 232 ns | 1.20× | lost |
+| exact `id`, ids by rank | `opaque-1000000` | XCDAT 15, 199 ns | Dict 128/8 routed, 262 ns | 1.32× | lost |
+| exact `id`, ids by rank | `pypi-full` | XCDAT 15, 132 ns | StringIndex, 186 ns | 1.41× | lost |
+| exact `id`, ids by rank | `titles-en-1000000` | XCDAT 15, 232 ns | Dict 128/8 routed, 283 ns | 1.22× | lost |
+| exact `id`, ids by rank | `titles-zh-1000000` | XCDAT 15, 183 ns | DoubleArray, 231 ns | 1.26× | lost |
+<!-- /table -->
+
+<sub>The cells lost, from the same campaign
+([`frontier-1m-2026-11-05-arz-ea82db8.json`](https://github.com/ilgrad/lexindex/blob/main/bench/results/frontier-1m-2026-11-05-arz-ea82db8.json)). An exact search answers a stranger exactly and
+numbers the keys by rank, as XCDAT does; the `id` column counts `HashedDictIndex`, whose
+`id_unchecked` takes a key's membership on trust ([against XCDAT](#hasheddictindex-against-xcdat)).</sub>
+
+At ten million keys:
+
+<!-- table: scoreboard bench/results/frontier-10m-2026-11-05-arz-7b65814.json view=summary -->
+- **Bytes a key**: smaller on all 6.
+- **`id`, any contract**: faster on all 6.
+- **Exact `id`, ids by rank**: faster on 5 (`dna-10000000`, `numeric-10000000`, `titles-en-10000000`, `urls-10000000`, `uuid-10000000`); slower on 1 (`opaque-10000000`), by 1.35×.
+- **Build**: faster on all 6.
+<!-- /table -->
+
+<sub>[`frontier-10m-2026-11-05-arz-7b65814.json`](https://github.com/ilgrad/lexindex/blob/main/bench/results/frontier-10m-2026-11-05-arz-7b65814.json).</sub>
+
+<!-- table: scoreboard bench/results/frontier-10m-2026-11-05-arz-7b65814.json view=losses -->
+| column | corpus | best from elsewhere | lexindex's best | ratio | verdict |
+|---|---|---|---|---:|---|
+| exact `id`, ids by rank | `opaque-10000000` | XCDAT 15, 316 ns | Dict 256 routed, 425 ns | 1.35× | lost |
+<!-- /table -->
+
+<sub>From the same campaign ([`frontier-10m-2026-11-05-arz-7b65814.json`](https://github.com/ilgrad/lexindex/blob/main/bench/results/frontier-10m-2026-11-05-arz-7b65814.json)).</sub>
+
+The other losses:
+
 - **Size on `paths` without labels.** MARISA at its smallest, 8.81 bytes a key at 23 tries under the
   tiny cache, beats a plain `DictIndex` block 1024's 9.28 there; only the opt-in `labels=True` build
   takes the corpus. And at lexindex 4.5.2, at ten million keys and at 19.2 million, mapped MARISA was
@@ -339,7 +382,10 @@ Every loss measured so far, in one place; each line links to the section that me
   its single lookup is 5 % behind PtrHash fast's, 3.6 ns against 3.4; with them off the two are level
   ([the perfect hash](#the-perfect-hash-against-ptrhash-and-phast)).
 - **The double array's build.** 0.160 s on the jieba dictionary, 3.0× darts-clone's time and 1.6×
-  cedar's ([on Chinese running text](#on-chinese-running-text-from-rust-and-from-python)).
+  cedar's ([on Chinese running text](#on-chinese-running-text-from-rust-and-from-python)). The
+  placer searches every free slot for the lowest base a row fits at, until late in a build;
+  darts-clone looks for a base only in its last 16 blocks, and cedar stops trying a block after a
+  set number of failures, and both take the first base that fits.
 
 ## The corpus set
 
@@ -1554,7 +1600,7 @@ them, both calls, and every row returns `(key, id)` pairs where the structure ha
 
 | | bytes/key | `common_prefix` | `longest_prefix` |
 |---|---:|---:|---:|
-| **lexindex `DoubleArrayIndex`** | 24.42 | **468 ns** | **213 ns** |
+| **lexindex `DoubleArrayIndex`** | 24.41 | **468 ns** | **213 ns** |
 | **lexindex `StringIndex`** | 5.95 | 491 | 273 |
 | `dawg2`, keys only | 23.96 | 544 | 590 |
 | `datrie` | 30.69 | 693 | 337 |
@@ -1985,11 +2031,11 @@ that campaign unrouted and 0.91–0.92 routed, at sizes up to 0.6 % smaller, and
 reads 0.96–1.02 (median 0.97). Other work while the 1 403 processes behind the table
 ran: median 0.02 busy CPUs, most 0.75.</sub>
 
-lexindex is on the front on all thirteen corpora — `DictIndex` on twelve, `StringIndex` on
-`numeric`, `HashedDictIndex` on every one — and `DictIndex` builds before every other structure on
-twelve, and second to `PerfectHashIndex` on `urls`, 335 ms against 277. It is ahead of the fastest
-build from elsewhere by 1.8× on `words` and `titles-en` and 2.1–8.1× on the rest. It is the smallest structure the campaign times on
-twelve of them, by 7.4 % on `opaque` up to 31 % on `dna`, the labelled build of block 1024 on `domains`, `idents`,
+lexindex is on the front on <!-- count: frontier bench/results/frontier-1m-2026-11-05-arz-ea82db8.json on=front who=lexindex -->all thirteen<!-- /count --> corpora — `DictIndex` on <!-- count: frontier bench/results/frontier-1m-2026-11-05-arz-ea82db8.json on=front who=dict -->twelve<!-- /count -->, `StringIndex` on
+`numeric`, `HashedDictIndex` on <!-- count: frontier bench/results/frontier-1m-2026-11-05-arz-ea82db8.json on=front who=hashed-closed -->all thirteen<!-- /count --> — and `DictIndex` builds before every other structure
+on <!-- count: frontier bench/results/frontier-1m-2026-11-05-arz-ea82db8.json on=build who=dict -->twelve<!-- /count -->, and second to `PerfectHashIndex` on `urls`, 335 ms against 277. It is ahead of the fastest
+build from elsewhere by 1.8× on `words` and `titles-en` and 2.1–8.1× on the rest. It is the smallest structure the campaign times
+on <!-- count: frontier bench/results/frontier-1m-2026-11-05-arz-ea82db8.json on=size who=dict -->twelve<!-- /count --> of them, by 7.4 % on `opaque` up to 31 % on `dna`, the labelled build of block 1024 on `domains`, `idents`,
 `paths`, `pypi`, `titles-en` and `urls` and the plain one elsewhere: 2.50 bytes a key on `words`
 against MARISA's 2.98 at ρ=2, 4.23 on `dna` against CoCo-trie's 6.14, 6.67 on `titles-ru` against
 8.61, 17.89 on `uuid` against PDT's 21.44 from a 16.2-second build. `paths` is the cell that turned
@@ -2044,16 +2090,16 @@ hash-order ids, so it is not the contract of the sorted searches and no count be
 is the fastest exact answer on all thirteen, at 0.58× (`numeric`) to 4.9× (`paths`) XCDAT 15's
 bytes.</sub>
 
-At a million keys lexindex's fastest exact search beats XCDAT 15 on three corpora of thirteen.
-`DoubleArrayIndex` takes `numeric`, 29 ns against 53 at 8.00 bytes a key against 7.05. Block 128 in
+At a million keys [the scoreboard](#the-scoreboard) counts the corpora where lexindex's fastest exact
+search beats XCDAT 15, ties it and trails it. `DoubleArrayIndex` takes `numeric`, 29 ns against 53 at 8.00 bytes a key against 7.05. Block 128 in
 microblocks of 8, routed, takes `dna`, 241 ns against 275 at 5.60 bytes a key against 22.46, and
-`urls`, 332 ns against 352 at 8.87 against 18.14. Four are within 3 % either way: `words`, on
+`urls`, 332 ns against 352 at 8.87 against 18.14. Within 3 % either way: `words`, on
 `DoubleArrayIndex`, 75 against 76, and `paths`, 617 against 618, `uuid`, 332 against 329, and
 `titles-ru`, 361 against 351, on that routed block. A cell is the single cold pass. A run of 4.5.3
 against this commit reads `DoubleArrayIndex`'s `id` on `words` at medians of 115 and 114 ns against
 113 and 131, the spread of its own lanes
 ([`rel-sentinels-2026-11-05-arz-ea82db8.txt`](https://github.com/ilgrad/lexindex/blob/main/bench/results/rel-sentinels-2026-11-05-arz-ea82db8.txt)).
-The other six trail by 1.20× to 1.41× —
+Behind, by the ratios the scoreboard gives:
 `DoubleArrayIndex` on `titles-zh`, 231 ns against 183, the routed block of 128 on `titles-en`, `opaque`
 and `domains`, and `StringIndex` on `idents` and `pypi`. Against ART, which reads faster than XCDAT 15
 on `opaque` alone and does not count its keys, `opaque` is 1.46×. `DoubleArrayIndex` is the fast end
@@ -2125,10 +2171,10 @@ beside every competitor. The competitors read
 median 1.03, every size byte-identical. Other work while the 620 processes ran: median 0.01 busy
 CPUs, most 0.13.</sub>
 
-At ten times the keys lexindex is on the front of all six corpora, and nothing from elsewhere is on
-any of them: `HashedDictIndex` closed on all six, `DictIndex` on five, and `StringIndex` on
+At ten times the keys lexindex is on the front of <!-- count: frontier bench/results/frontier-10m-2026-11-05-arz-7b65814.json on=front who=lexindex -->all six<!-- /count --> corpora, and nothing from elsewhere is on
+any of them: `HashedDictIndex` closed on <!-- count: frontier bench/results/frontier-10m-2026-11-05-arz-7b65814.json on=front who=hashed-closed -->all six<!-- /count -->, `DictIndex` on <!-- count: frontier bench/results/frontier-10m-2026-11-05-arz-7b65814.json on=front who=dict -->five<!-- /count -->, and `StringIndex` on
 `numeric`, where it is the smallest and the fastest exact search. `DictIndex` is the smallest
-structure on the other five: `dna` at 3.81 bytes a key at block 1024 against C²-CoCo's 5.98 at ρ=1,
+structure on the other <!-- count: frontier bench/results/frontier-10m-2026-11-05-arz-7b65814.json on=size who=dict -->five<!-- /count -->: `dna` at 3.81 bytes a key at block 1024 against C²-CoCo's 5.98 at ρ=1,
 `opaque` 9.95 against PDT's 13.73 and `uuid` 17.42 against PDT's 20.59 — builds of 113 and 124
 seconds against 0.9 and 1.2 — and, by a narrower 9.8 % and 10.8 % with the labelled build and 6.1 %
 and 7.0 % without it, `titles-en` and `urls` against
@@ -2215,7 +2261,7 @@ XCDAT 15 reads 0.98–1.02 of 4.4's subset of 2026-09-24 at `3a73ed5`, every `Di
 5.53 and 5.68 where it was 5.65 and 5.78, since a build past about 2.6 million keys mines its
 phrases from more of its sample.</sub>
 
-Routed, the exact search is ahead of XCDAT 15 on five corpora of six at ten million keys: `numeric`,
+Routed, the exact search is ahead of XCDAT 15 at ten million keys ([counted](#the-scoreboard)) on `numeric`,
 where `StringIndex` reads 62 ns against 193 and holds all ten million keys in 356 bytes; `dna`,
 block 1024 routed at 402 against 556; `urls`, block 1024 routed at 568 against 687; `titles-en`,
 block 256 routed at 497 against 547; and `uuid`, block 1024 routed at 493 against 531. `opaque` is the loss:
@@ -2250,6 +2296,109 @@ twelve corpora it runs at a million keys, it is larger. Routed, `DictIndex` read
 all eight.
 On `titles-ru` `HashedDictIndex` closed reads 58 ns against its 381, at 9.58 bytes a key against
 9.14.
+
+### The scoreboard
+
+Every column the campaign measures, a corpus a row: the best row from elsewhere, lexindex's best row
+that answers the column, the ratio of the two, and the verdict, level when the two are within 3 %
+either way. Bytes a key and the build take every lexindex row. `id` under any contract takes
+`HashedDictIndex`, whose `id_unchecked` takes a key's membership on trust. An exact `id` takes only
+the searches that answer a stranger exactly and number the keys by rank, as XCDAT does: not
+`HashedDictIndex`, and not `PerfectHashIndex`, whose ids are its slots. ART and C-ART, which do not
+count their keys, are left out, as everywhere on this page. The counts of corpora in
+[where lexindex loses](#where-lexindex-loses) are rendered from these cells. A million keys:
+
+<!-- table: scoreboard bench/results/frontier-1m-2026-11-05-arz-ea82db8.json -->
+| column | corpus | best from elsewhere | lexindex's best | ratio | verdict |
+|---|---|---|---|---:|---|
+| bytes a key | `words-full` | MARISA ρ=2, 2.98 | Dict 1024, 2.50 | 0.84× | won |
+| bytes a key | `dna-1000000` | CoCo, 6.14 | Dict 1024, 4.23 | 0.69× | won |
+| bytes a key | `domains-1000000` | MARISA ρ=2, 4.87 | Dict 1024 labelled, 4.22 | 0.87× | won |
+| bytes a key | `idents-1000000` | MARISA ρ=2, 5.61 | Dict 1024 labelled, 4.88 | 0.87× | won |
+| bytes a key | `numeric-1000000` | CoCo, 0.52 | StringIndex, 301 B | under 0.01× | won |
+| bytes a key | `opaque-1000000` | CoCo, 11.11 | Dict 1024, 10.29 | 0.93× | won |
+| bytes a key | `paths-1000000` | MARISA ρ=2, 9.47 | Dict 1024 labelled, 8.50 | 0.90× | won |
+| bytes a key | `pypi-full` | MARISA ρ=2, 4.51 | Dict 1024 labelled, 3.88 | 0.86× | won |
+| bytes a key | `titles-en-1000000` | MARISA ρ=2, 8.19 | Dict 1024 labelled, 6.91 | 0.84× | won |
+| bytes a key | `titles-ru-1000000` | MARISA ρ=2, 8.61 | Dict 1024, 6.67 | 0.78× | won |
+| bytes a key | `titles-zh-1000000` | MARISA ρ=2, 6.54 | Dict 1024, 5.67 | 0.87× | won |
+| bytes a key | `urls-1000000` | MARISA ρ=2, 8.39 | Dict 1024 labelled, 6.98 | 0.83× | won |
+| bytes a key | `uuid-1000000` | PDT, 21.44 | Dict 1024, 17.89 | 0.83× | won |
+| `id`, any contract | `words-full` | XCDAT 15, 76 ns | HashedDict closed, 14 ns | 0.18× | won |
+| `id`, any contract | `dna-1000000` | XCDAT 15, 275 ns | HashedDict closed, 51 ns | 0.19× | won |
+| `id`, any contract | `domains-1000000` | XCDAT 15, 146 ns | HashedDict closed, 29 ns | 0.20× | won |
+| `id`, any contract | `idents-1000000` | XCDAT 15, 194 ns | HashedDict closed, 38 ns | 0.19× | won |
+| `id`, any contract | `numeric-1000000` | XCDAT 15, 53 ns | HashedDict closed, 13 ns | 0.25× | won |
+| `id`, any contract | `opaque-1000000` | XCDAT 15, 199 ns | HashedDict closed, 49 ns | 0.25× | won |
+| `id`, any contract | `paths-1000000` | XCDAT 15, 618 ns | HashedDict closed, 103 ns | 0.17× | won |
+| `id`, any contract | `pypi-full` | XCDAT 15, 132 ns | HashedDict closed, 27 ns | 0.21× | won |
+| `id`, any contract | `titles-en-1000000` | XCDAT 15, 232 ns | HashedDict closed, 44 ns | 0.19× | won |
+| `id`, any contract | `titles-ru-1000000` | XCDAT 15, 351 ns | HashedDict closed, 58 ns | 0.17× | won |
+| `id`, any contract | `titles-zh-1000000` | XCDAT 15, 183 ns | HashedDict closed, 35 ns | 0.19× | won |
+| `id`, any contract | `urls-1000000` | XCDAT 15, 352 ns | HashedDict closed, 65 ns | 0.18× | won |
+| `id`, any contract | `uuid-1000000` | XCDAT 15, 329 ns | HashedDict closed, 61 ns | 0.19× | won |
+| exact `id`, ids by rank | `words-full` | XCDAT 15, 76 ns | DoubleArray, 75 ns | 0.99× | level |
+| exact `id`, ids by rank | `dna-1000000` | XCDAT 15, 275 ns | Dict 128/8 routed, 241 ns | 0.88× | won |
+| exact `id`, ids by rank | `domains-1000000` | XCDAT 15, 146 ns | Dict 128/8 routed, 196 ns | 1.34× | lost |
+| exact `id`, ids by rank | `idents-1000000` | XCDAT 15, 194 ns | StringIndex, 232 ns | 1.20× | lost |
+| exact `id`, ids by rank | `numeric-1000000` | XCDAT 15, 53 ns | DoubleArray, 29 ns | 0.54× | won |
+| exact `id`, ids by rank | `opaque-1000000` | XCDAT 15, 199 ns | Dict 128/8 routed, 262 ns | 1.32× | lost |
+| exact `id`, ids by rank | `paths-1000000` | XCDAT 15, 618 ns | Dict 128/8 routed, 617 ns | 1.00× | level |
+| exact `id`, ids by rank | `pypi-full` | XCDAT 15, 132 ns | StringIndex, 186 ns | 1.41× | lost |
+| exact `id`, ids by rank | `titles-en-1000000` | XCDAT 15, 232 ns | Dict 128/8 routed, 283 ns | 1.22× | lost |
+| exact `id`, ids by rank | `titles-ru-1000000` | XCDAT 15, 351 ns | Dict 128/8 routed, 361 ns | 1.03× | level |
+| exact `id`, ids by rank | `titles-zh-1000000` | XCDAT 15, 183 ns | DoubleArray, 231 ns | 1.26× | lost |
+| exact `id`, ids by rank | `urls-1000000` | XCDAT 15, 352 ns | Dict 128/8 routed, 332 ns | 0.94× | won |
+| exact `id`, ids by rank | `uuid-1000000` | XCDAT 15, 329 ns | Dict 128/8 routed, 332 ns | 1.01× | level |
+| build | `words-full` | C²-FST, 68 ms | Dict 256, 39 ms | 0.57× | won |
+| build | `dna-1000000` | MARISA, 649 ms | Dict 256, 80 ms | 0.12× | won |
+| build | `domains-1000000` | MARISA, 457 ms | Dict 256, 163 ms | 0.36× | won |
+| build | `idents-1000000` | MARISA, 440 ms | Dict 32, 189 ms | 0.43× | won |
+| build | `numeric-1000000` | PDT, 104 ms | Dict 1024, 49 ms | 0.47× | won |
+| build | `opaque-1000000` | MARISA, 458 ms | Dict 32, 99 ms | 0.22× | won |
+| build | `paths-1000000` | C²-MARISA, 1320 ms | Dict 32, 398 ms | 0.30× | won |
+| build | `pypi-full` | XCDAT 16, 340 ms | Dict 32, 136 ms | 0.40× | won |
+| build | `titles-en-1000000` | MARISA, 569 ms | Dict 256 routed, 324 ms | 0.57× | won |
+| build | `titles-ru-1000000` | MARISA, 723 ms | Dict 32, 259 ms | 0.36× | won |
+| build | `titles-zh-1000000` | XCDAT 8, 497 ms | Dict 32, 199 ms | 0.40× | won |
+| build | `urls-1000000` | MARISA, 948 ms | PerfectHash (ids in hash order), 277 ms | 0.29× | won |
+| build | `uuid-1000000` | MARISA, 661 ms | Dict 32, 165 ms | 0.25× | won |
+<!-- /table -->
+
+<sub>From the campaign above ([`frontier-1m-2026-11-05-arz-ea82db8.json`](https://github.com/ilgrad/lexindex/blob/main/bench/results/frontier-1m-2026-11-05-arz-ea82db8.json)).</sub>
+
+Ten million keys:
+
+<!-- table: scoreboard bench/results/frontier-10m-2026-11-05-arz-7b65814.json -->
+| column | corpus | best from elsewhere | lexindex's best | ratio | verdict |
+|---|---|---|---|---:|---|
+| bytes a key | `dna-10000000` | C²-CoCo ρ=1, 5.98 | Dict 1024, 3.81 | 0.64× | won |
+| bytes a key | `numeric-10000000` | CoCo, 0.51 | StringIndex, 356 B | under 0.01× | won |
+| bytes a key | `opaque-10000000` | PDT, 13.73 | Dict 1024, 9.95 | 0.72× | won |
+| bytes a key | `titles-en-10000000` | MARISA ρ=2, 5.71 | Dict 1024 labelled, 5.15 | 0.90× | won |
+| bytes a key | `urls-10000000` | MARISA ρ=2, 5.83 | Dict 1024 labelled, 5.20 | 0.89× | won |
+| bytes a key | `uuid-10000000` | PDT, 20.59 | Dict 1024, 17.42 | 0.85× | won |
+| `id`, any contract | `dna-10000000` | XCDAT 15, 556 ns | HashedDict closed, 72 ns | 0.13× | won |
+| `id`, any contract | `numeric-10000000` | XCDAT 15, 193 ns | HashedDict closed, 36 ns | 0.18× | won |
+| `id`, any contract | `opaque-10000000` | XCDAT 15, 316 ns | HashedDict closed, 73 ns | 0.23× | won |
+| `id`, any contract | `titles-en-10000000` | XCDAT 15, 547 ns | HashedDict closed, 67 ns | 0.12× | won |
+| `id`, any contract | `urls-10000000` | XCDAT 15, 687 ns | HashedDict closed, 80 ns | 0.12× | won |
+| `id`, any contract | `uuid-10000000` | XCDAT 15, 531 ns | HashedDict closed, 78 ns | 0.15× | won |
+| exact `id`, ids by rank | `dna-10000000` | XCDAT 15, 556 ns | Dict 1024 routed, 402 ns | 0.72× | won |
+| exact `id`, ids by rank | `numeric-10000000` | XCDAT 15, 193 ns | StringIndex, 62 ns | 0.32× | won |
+| exact `id`, ids by rank | `opaque-10000000` | XCDAT 15, 316 ns | Dict 256 routed, 425 ns | 1.35× | lost |
+| exact `id`, ids by rank | `titles-en-10000000` | XCDAT 15, 547 ns | Dict 256 routed, 497 ns | 0.91× | won |
+| exact `id`, ids by rank | `urls-10000000` | XCDAT 15, 687 ns | Dict 1024 routed, 568 ns | 0.83× | won |
+| exact `id`, ids by rank | `uuid-10000000` | XCDAT 15, 531 ns | Dict 1024 routed, 493 ns | 0.93× | won |
+| build | `dna-10000000` | MARISA, 7520 ms | Dict 1024, 698 ms | 0.09× | won |
+| build | `numeric-10000000` | PDT, 1167 ms | Dict 1024, 490 ms | 0.42× | won |
+| build | `opaque-10000000` | MARISA, 5988 ms | Dict 1024, 874 ms | 0.15× | won |
+| build | `titles-en-10000000` | MARISA, 6364 ms | Dict 32, 2181 ms | 0.34× | won |
+| build | `urls-10000000` | MARISA, 10756 ms | Dict 32, 2275 ms | 0.21× | won |
+| build | `uuid-10000000` | MARISA, 7781 ms | Dict 1024, 1173 ms | 0.15× | won |
+<!-- /table -->
+
+<sub>From the ten-million campaign ([`frontier-10m-2026-11-05-arz-7b65814.json`](https://github.com/ilgrad/lexindex/blob/main/bench/results/frontier-10m-2026-11-05-arz-7b65814.json)).</sub>
 
 ### MARISA at its smallest
 

@@ -69,6 +69,9 @@
 // Edition 2024 already warns; deny so an `unsafe` operation inside an `unsafe fn` must name its
 // own justification in an `unsafe {}` block rather than ride on the signature.
 #![deny(unsafe_op_in_unsafe_fn)]
+// And each `unsafe` block or impl names it in a `// SAFETY:` comment directly above. The crate's
+// own tests are left out: their `unsafe` exercises the library's, and SECURITY.md does not count it.
+#![cfg_attr(not(test), deny(clippy::undocumented_unsafe_blocks))]
 // Feature badges on docs.rs. `doc_cfg` is nightly-only and docs.rs builds on nightly with the
 // `--cfg docsrs` its metadata in `Cargo.toml` asks for; no other build ever sees the cfg, so the
 // attribute costs a stable compiler nothing.
@@ -97,6 +100,8 @@ pub use hash::hash_pair_bytes;
 #[doc(hidden)]
 pub use mphf::Mphf;
 mod dict_index;
+#[cfg(all(feature = "fuzzing", feature = "mph"))]
+mod differential;
 mod double_array;
 mod estimate;
 mod extsort;
@@ -105,6 +110,7 @@ mod fst_bounds;
 mod fst_walk;
 mod inspect;
 mod labels;
+mod matching;
 mod offsets;
 mod overlay;
 mod packed;
@@ -119,6 +125,7 @@ pub use dict_index::{DictIndex, DictLayout, DictProfile, DictSections};
 pub use double_array::DoubleArrayIndex;
 pub use estimate::{Estimate, Kind, Needs, Objective, Plan, Workload, plan, plan_file, plan_for};
 pub use inspect::{BlobInfo, BlobKind, OverlayInfo, inspect, inspect_file};
+pub use matching::MatchBoundary;
 pub use overlay::{Overlay, OverlayBase, OverlayExact, OverlayKeys};
 pub use string_index::StringIndex;
 
@@ -210,6 +217,39 @@ pub mod fuzzing {
         crate::ClosedHashIndex::fuzz_parse_frame(bytes)
     }
 
+    /// Load a `CompactHashIndex` blob both ways and query what loaded; `true` if the checked way
+    /// did. The framing stops before the perfect hash and the fingerprint table, and a query reads
+    /// both -- so this target asks: ids inside `[0, n)` from `id`, `id_unchecked` and `ids_of`.
+    pub fn load_compact(bytes: &[u8]) -> bool {
+        crate::CompactHashIndex::fuzz_load_and_query(bytes)
+    }
+
+    /// [`load_compact`] for a `ClosedHashIndex` blob, whose one loader verifies the payload
+    /// checksum: the bytes are loaded as they are and resealed, both checksums recomputed, so a
+    /// mutation reaches the perfect hash and the side table.
+    pub fn load_closed(bytes: &[u8]) -> bool {
+        crate::ClosedHashIndex::fuzz_load_and_query(bytes)
+    }
+
+    /// [`load_compact`] for a `PerfectHashIndex` blob, with every stored key read back by `key`
+    /// and asked for beside the strangers. A `BMPA` blob's ranks and its rank → slot table are
+    /// bounded where a query reads them, not at load, so the queries are what hold them: `ids_of`
+    /// agreeing with `id`, and the keys of a keyless one read from its slots.
+    pub fn load_perfect(bytes: &[u8]) -> bool {
+        crate::PerfectHashIndex::fuzz_load_and_query(bytes)
+    }
+    /// The three hash indexes with each remap entry at a boundary value in turn, and with a `u32`
+    /// boundary value written at every byte of a small blob: every copy loaded both ways and
+    /// queried as [`load_perfect`] queries. How many copies of each kind ran, perfect, compact,
+    /// closed.
+    pub fn hash_boundaries(remapped: &[String], small: &[String]) -> [(usize, usize); 3] {
+        [
+            crate::PerfectHashIndex::fuzz_boundaries(remapped, small),
+            crate::CompactHashIndex::fuzz_boundaries(remapped, small),
+            crate::ClosedHashIndex::fuzz_boundaries(remapped, small),
+        ]
+    }
+
     /// Load a `DictIndex` blob both ways and query what loaded; `true` if the checked way did.
     /// `from_bytes` walks the four per-block arrays and the mapping's loader takes them as they
     /// are, and the front-coded block data is read as the queries reach it either way, each
@@ -228,10 +268,26 @@ pub mod fuzzing {
     /// Load a `DoubleArrayIndex` blob both ways and query what loaded; `true` if the checked way
     /// did. Both loaders walk every slot before a query can read one, which is what lets the walks
     /// read without a bounds check — so this target queries, with probes spelled from the blob's
-    /// own characters: ids inside `[0, n)`, matches in order on character boundaries, and the
-    /// occurrence walk agreeing with the prefix walk from every character.
+    /// own characters: ids inside `[0, n)`, matches in order on character boundaries, the
+    /// occurrence walk agreeing with the prefix walk from every character, and the
+    /// leftmost-longest walk with the prefix walk from each start it reaches.
     pub fn load_double_array(bytes: &[u8]) -> bool {
         crate::DoubleArrayIndex::fuzz_load_and_query(bytes)
+    }
+
+    /// Build indexes over the keys `data` spells and hold each to one oracle, the distinct keys in
+    /// byte order; then write each out, load it back and hold it again. Returns the distinct keys.
+    ///
+    /// The other targets start from a blob, so nothing but proptest's key sets of a few dozen
+    /// short keys ever reached a builder. Here the keys are the input -- UTF-8, lossily, one a
+    /// line, after a byte that picks the family built beside the double array, the dictionary's
+    /// block and a fingerprint width -- and a placement or a numbering that answers one key wrong
+    /// fails as a wrong id. Every ordered index answers ranks, the double array's walks report
+    /// the keys the query starts with, and sorted input builds the same bytes; the hash indexes
+    /// answer each key's own id and number the keys densely, the keyless ones counting two keys
+    /// equal in both hashes as one, as documented.
+    pub fn build_differential(data: &[u8]) -> usize {
+        crate::differential::build_and_compare(data)
     }
 
     /// [`parse_compact_frame`] for a `PerfectHashIndex` blob, whose framing also has to validate an
@@ -240,15 +296,8 @@ pub mod fuzzing {
         crate::PerfectHashIndex::fuzz_parse_frame(bytes, verify)
     }
 
-    /// Load a `PerfectHashIndex` blob both ways and query what loaded; `true` if the checked way
-    /// did. A `BMPA` blob's ranks and its rank → slot table are bounded where a query reads them,
-    /// not at load, so this target queries: ids inside `[0, n)` from `id`, `id_unchecked` and
-    /// `ids_of`, `ids_of` agreeing with `id`, and `key` on any id.
-    pub fn load_perfect(bytes: &[u8]) -> bool {
-        crate::PerfectHashIndex::fuzz_load_and_query(bytes)
-    }
-
-    /// Load a standalone `MPH2` (or 1.0's `MPH1`) blob and query the table it produced.
+    /// Load a standalone `MPH3` blob (or an `MPH2` one, or 1.0's `MPH1`) and query the table it
+    /// produced.
     ///
     /// The other targets reach this format only through a `BMP9`/`BCH9` header, which means a
     /// mutation has to keep two checksums and a length identity intact before the MPH region is
@@ -336,14 +385,24 @@ pub mod fuzzing {
     /// **no input may panic out of this function**, and any index that does load must answer its
     /// own keys with their own ranks and decode each of them back, because the loader checked
     /// every node's outputs and bytes to say so. The walks that read the transducer lazily, a
-    /// field at a time, must also agree with `fst`'s own decoder on every key and one past it.
+    /// field at a time, must also agree with `fst`'s own decoder on every key and one past it, a
+    /// scan resumed after each key must start at the next one, and the leftmost-longest scan must
+    /// find each key in itself as one match, whole.
     pub fn parse_string(bytes: &[u8]) -> bool {
         let Ok(idx) = crate::StringIndex::from_untrusted_bytes(bytes) else {
             return false;
         };
         let mut n = 0u64;
+        let mut cursor: Option<String> = None;
         for (rank, (key, id)) in idx.iter().enumerate() {
             assert_eq!(id, rank as u64, "loaded index answers {key:?} with {id}");
+            if let Some(after) = cursor.replace(key.clone()) {
+                assert_eq!(
+                    idx.iter_after(&after).next(),
+                    Some((key.clone(), id)),
+                    "the scan resumed after {after:?} does not start at {key:?}"
+                );
+            }
             assert_eq!(
                 idx.id(&key),
                 Some(id),
@@ -368,6 +427,21 @@ pub mod fuzzing {
                     "{q:?} does not end at {key:?}"
                 );
             }
+            for boundary in [crate::MatchBoundary::Any, crate::MatchBoundary::Word] {
+                let mut matches = Vec::new();
+                idx.for_each_match(&key, boundary, |start, end, v| {
+                    matches.push((start, end, v))
+                });
+                let whole: &[_] = if key.is_empty() {
+                    &[]
+                } else {
+                    &[(0, key.len(), id)]
+                };
+                assert_eq!(
+                    matches, whole,
+                    "{key:?} is not its own one {boundary:?} match"
+                );
+            }
             n += 1;
         }
         assert_eq!(n, idx.len() as u64, "the scan and the length disagree");
@@ -385,6 +459,16 @@ struct ReadmeDoctests;
 #[cfg(all(doctest, feature = "mph", feature = "mmap"))]
 #[doc = include_str!("../docs/usage.md")]
 struct UsageDoctests;
+
+// And the migration guides: their 5.0 code runs, and a block that shows the old API beside the new
+// is fenced `ignore`, which rustdoc skips and the docs site highlights as Rust (`mkdocs.yml`).
+#[cfg(all(doctest, feature = "mph", feature = "mmap"))]
+#[doc = include_str!("../docs/migration-4.md")]
+struct Migration4Doctests;
+
+#[cfg(all(doctest, feature = "mph", feature = "mmap"))]
+#[doc = include_str!("../docs/migration-5.md")]
+struct Migration5Doctests;
 
 use std::fmt;
 

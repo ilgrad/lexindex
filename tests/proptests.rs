@@ -2,7 +2,7 @@
 //! robustness — `from_bytes` on arbitrary bytes (`StringIndex`, whose loader is safe) or on a
 //! corrupted self-produced blob (all three) must fail cleanly, never panic.
 
-use lexindex::{DictIndex, DoubleArrayIndex, Overlay, StringIndex};
+use lexindex::{DictIndex, DoubleArrayIndex, MatchBoundary, Overlay, StringIndex};
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -297,6 +297,46 @@ fn check_overlay_matches_a_set(initial: &[String], ops: &[Op]) {
     }
 }
 
+/// Paths over a few long segments that recur under many parents, with a number among them and
+/// one path a prefix of another: the shape a dictionary of trie labels is for, in sets large
+/// enough that labels pay for themselves.
+fn path_keys() -> impl Strategy<Value = Vec<String>> {
+    let segment = prop::sample::select(vec![
+        "locale/translations",
+        "python3.14/site-packages",
+        "documentation/reference-manual",
+        "release-notes/changelog-archive",
+        "node_modules",
+        "x",
+        "",
+    ]);
+    let path = (prop::collection::vec(segment, 1..5), 0u32..60)
+        .prop_map(|(s, i)| format!("/{}/{i}/{}", s.join("/"), s[0]));
+    prop::collection::vec(path, 200..1500)
+}
+
+/// A temporary directory of its own for each case, removed when the case ends.
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    fn new(what: &str) -> Self {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "lexindex-proptests-{what}-{}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).ok();
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
@@ -519,8 +559,11 @@ proptest! {
 #[cfg(feature = "mph")]
 mod mph {
     use super::{distinct_sorted, multibyte_keys};
-    use lexindex::{CompactHashIndex, PerfectHashIndex};
+    use lexindex::{
+        ClosedHashIndex, CompactHashIndex, DictIndex, HashedDictIndex, PerfectHashIndex,
+    };
     use proptest::prelude::*;
+    use std::collections::BTreeSet;
 
     fn check_perfect_hash_roundtrip(keys: &[String]) {
         let idx = PerfectHashIndex::build(keys).unwrap();
@@ -645,6 +688,44 @@ mod mph {
             check_compact_no_false_negative(&keys, fp);
         }
 
+        /// Byte keys, most of them not UTF-8, against the set of them: both keyless indexes give
+        /// every distinct key its own id in `[0, n)`, the batch agrees with the single lookups,
+        /// and `CompactHashIndex` never answers a member `None`. A key that is UTF-8 answers the
+        /// same through the `&str` forms.
+        #[test]
+        fn byte_keys_are_ids_of_the_set_of_them(
+            keys in prop::collection::vec(prop::collection::vec(any::<u8>(), 0..6), 0..60),
+            fp in prop::sample::select(vec![8u32, 16, 32]),
+        ) {
+            let set: BTreeSet<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+            let compact = CompactHashIndex::build_bits_bytes(&keys, fp).unwrap();
+            let closed = ClosedHashIndex::build_bytes(&keys).unwrap();
+            prop_assert_eq!((compact.len(), closed.len()), (set.len(), set.len()));
+            let members: Vec<&[u8]> = set.iter().copied().collect();
+            let ids: Vec<u32> = members.iter().map(|k| compact.id_bytes(k).unwrap()).collect();
+            prop_assert_eq!(
+                compact.ids_of_bytes(&members),
+                ids.iter().map(|&id| Some(id)).collect::<Vec<_>>()
+            );
+            for (k, &id) in members.iter().zip(&ids) {
+                prop_assert!(compact.contains_bytes(k));
+                prop_assert_eq!(compact.id_unchecked_bytes(k), id);
+                if let Ok(s) = std::str::from_utf8(k) {
+                    prop_assert_eq!(compact.id(s), Some(id));
+                    prop_assert_eq!(closed.id(s), closed.id_bytes(k));
+                }
+            }
+            let closed_ids = closed.ids_of_bytes(&members);
+            prop_assert_eq!(
+                &closed_ids,
+                &members.iter().map(|k| closed.id_bytes(k)).collect::<Vec<_>>()
+            );
+            for mut ids in [ids, closed_ids] {
+                ids.sort_unstable();
+                prop_assert_eq!(ids, (0..set.len() as u32).collect::<Vec<_>>());
+            }
+        }
+
         // The never-panics property on arbitrary bytes lives with the *safe* framing parser in each
         // index's own tests (`parse_frame_never_panics`), where the framing parser is reachable
         // without building an index first.
@@ -694,6 +775,105 @@ mod mph {
 
             let string = lexindex::StringIndex::build(&keys).unwrap().to_bytes();
             prop_assert_eq!(&string, &lexindex::StringIndex::build(&keys).unwrap().to_bytes());
+        }
+        /// A closed hash maps its members onto `[0, n)` one to one, and the batch answers as `id`
+        /// does for members and strangers alike, built and loaded.
+        #[test]
+        fn closed_hash_ids_are_a_permutation_and_the_batch_agrees(
+            keys in multibyte_keys(),
+            probes in multibyte_keys(),
+        ) {
+            let expected = distinct_sorted(keys.clone());
+            let built = ClosedHashIndex::build(&keys).unwrap();
+            let loaded = ClosedHashIndex::from_bytes(&built.to_bytes()).unwrap();
+            for idx in [&built, &loaded] {
+                prop_assert_eq!(idx.len(), expected.len());
+                let mut ids: Vec<u32> = expected.iter().map(|k| idx.id(k)).collect();
+                ids.sort_unstable();
+                prop_assert_eq!(ids, (0..expected.len() as u32).collect::<Vec<_>>());
+                let all: Vec<&String> = expected.iter().chain(&probes).collect();
+                let one_by_one: Vec<u32> = all.iter().map(|k| idx.id(k)).collect();
+                prop_assert_eq!(idx.ids_of(&all), one_by_one);
+            }
+        }
+
+        /// A hashed dictionary answers a member with its rank in the dictionary at every width;
+        /// at zero bits a stranger is `None`, and at any other width an answer is still a rank.
+        #[test]
+        fn hashed_dict_ids_are_the_dictionary_ranks(
+            keys in multibyte_keys(),
+            probes in multibyte_keys(),
+            bits in prop::sample::select(vec![0u32, 1, 8, 32]),
+        ) {
+            let expected = distinct_sorted(keys.clone());
+            let idx = HashedDictIndex::from_dict(DictIndex::build(&keys).unwrap(), bits).unwrap();
+            prop_assert_eq!(idx.len(), expected.len());
+            for (rank, key) in expected.iter().enumerate() {
+                prop_assert_eq!(idx.id(key), Some(rank as u64), "{:?}", key);
+            }
+            for p in probes.iter().filter(|p| expected.binary_search(p).is_err()) {
+                let got = idx.id(p);
+                if bits == 0 {
+                    prop_assert_eq!(got, None, "{:?}", p);
+                } else {
+                    prop_assert!(got.is_none_or(|r| r < expected.len() as u64), "{:?}", p);
+                }
+            }
+            let all: Vec<&String> = expected.iter().chain(&probes).collect();
+            let one_by_one: Vec<Option<u64>> = all.iter().map(|k| idx.id(k)).collect();
+            prop_assert_eq!(idx.ids_of(&all), one_by_one);
+        }
+
+        /// The file each hash index's `build_to_file` writes is the blob its `build` makes, and the
+        /// count it returns is the distinct keys, which the perfect hash's file build takes
+        /// distinct. Where the perfect hash's in-memory build merged its keys into one superstring
+        /// -- which needs every key at once -- the file keeps the blocked arena, and answers every
+        /// key with the same id.
+        #[test]
+        fn hash_build_to_file_writes_what_build_makes(keys in multibyte_keys(), bits in 1u32..=32) {
+            let expected = distinct_sorted(keys.clone());
+            let n = expected.len();
+            let dir = super::Scratch::new("hash-to-file");
+            // The perfect hash builds to a file through a mapping.
+            #[cfg(feature = "mmap")]
+            for fingerprints in [false, true] {
+                let path = dir.0.join(format!("perfect-{fingerprints}.bmp"));
+                let (written, built) = if fingerprints {
+                    (
+                        PerfectHashIndex::build_to_file_with_fingerprints(&path, || expected.iter()),
+                        PerfectHashIndex::build_with_fingerprints(&keys),
+                    )
+                } else {
+                    (
+                        PerfectHashIndex::build_to_file(&path, || expected.iter()),
+                        PerfectHashIndex::build(&keys),
+                    )
+                };
+                prop_assert_eq!(written.unwrap(), n);
+                let (file, built) = (std::fs::read(&path).unwrap(), built.unwrap());
+                let blob = built.to_bytes().unwrap();
+                if arena_tag(&blob) & 0x3F == 0x13 {
+                    prop_assert!(file.len() > blob.len(), "a merged arena is the smaller");
+                    let loaded = PerfectHashIndex::from_bytes(&file).unwrap();
+                    for key in &expected {
+                        prop_assert_eq!(loaded.id(key), built.id(key), "{:?}", key);
+                    }
+                } else {
+                    prop_assert_eq!(file, blob, "fingerprints {}", fingerprints);
+                }
+            }
+            let path = dir.0.join("compact.bch");
+            prop_assert_eq!(CompactHashIndex::build_bits_to_file(&keys, &path, bits).unwrap(), n);
+            prop_assert_eq!(
+                std::fs::read(&path).unwrap(),
+                CompactHashIndex::build_bits(&keys, bits).unwrap().to_bytes().unwrap()
+            );
+            let path = dir.0.join("closed.bcl");
+            prop_assert_eq!(ClosedHashIndex::build_to_file(&keys, &path).unwrap(), n);
+            prop_assert_eq!(
+                std::fs::read(&path).unwrap(),
+                ClosedHashIndex::build(&keys).unwrap().to_bytes()
+            );
         }
     }
 }
@@ -751,5 +931,123 @@ proptest! {
         texts in double_array_texts(),
     ) {
         check_double_array_agrees_with_string_index(&keys, &texts);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    /// A build that tries trie labels answers every question the plain build does, whether the
+    /// labels won or not, built and loaded.
+    #[test]
+    fn a_labelled_dictionary_answers_as_the_plain_one(
+        keys in path_keys(),
+        probes in path_keys(),
+        block in prop::sample::select(vec![4usize, 32, 256]),
+    ) {
+        let plain = DictIndex::build_with_block(&keys, block).unwrap();
+        let labelled =
+            DictIndex::build_with(&keys, lexindex::DictLayout::new(block).with_labels(true)).unwrap();
+        let loaded = DictIndex::from_bytes(&labelled.to_bytes()).unwrap();
+        for idx in [&labelled, &loaded] {
+            prop_assert_eq!(idx.len(), plain.len());
+            for rank in 0..=plain.len() as u64 {
+                prop_assert_eq!(idx.key(rank), plain.key(rank), "key({})", rank);
+            }
+            for q in keys.iter().chain(&probes) {
+                prop_assert_eq!(idx.id(q), plain.id(q), "id({:?})", q);
+                prop_assert_eq!(idx.lower_bound(q), plain.lower_bound(q), "lower_bound({:?})", q);
+            }
+            for p in ["", "/", "/usr", "/usr/share/"] {
+                prop_assert_eq!(idx.prefix_id_range(p), plain.prefix_id_range(p), "{:?}", p);
+            }
+        }
+    }
+
+    /// The file `build_to_file` writes is the blob `build` makes, for both ordered indexes that
+    /// have one, and the count it returns is the distinct keys.
+    #[test]
+    fn build_to_file_writes_what_build_makes(
+        keys in multibyte_keys(),
+        block in prop::sample::select(vec![4usize, 64, 256]),
+    ) {
+        let n = distinct_sorted(keys.clone()).len();
+        let dir = Scratch::new("to-file");
+        let path = dir.0.join("string.bix");
+        prop_assert_eq!(StringIndex::build_to_file(&keys, &path).unwrap(), n);
+        prop_assert_eq!(std::fs::read(&path).unwrap(), StringIndex::build(&keys).unwrap().to_bytes());
+        let path = dir.0.join("dict.bdx");
+        prop_assert_eq!(DictIndex::build_to_file_with_block(&keys, &path, block).unwrap(), n);
+        prop_assert_eq!(
+            std::fs::read(&path).unwrap(),
+            DictIndex::build_with_block(&keys, block).unwrap().to_bytes()
+        );
+    }
+}
+
+/// Word characters (`a`, `é`, `中`, `_`) and others (a space, `-`, `😀`), so that keys span words
+/// and a boundary falls inside and between them.
+const MATCH_CHARS: [char; 7] = ['a', 'é', '中', '_', ' ', '-', '😀'];
+
+/// The leftmost-longest scan written from its definition: at each start, the longest key that
+/// begins there — and, under the word boundary, has no word character on either side — then on
+/// after it, or one character on. The id is the key's rank among the distinct keys.
+fn naive_matches(keys: &[String], text: &str, boundary: MatchBoundary) -> Vec<(usize, usize, u64)> {
+    let sorted = distinct_sorted(keys.to_vec());
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < text.len() {
+        let before = text[..start].chars().next_back();
+        let longest = sorted
+            .iter()
+            .enumerate()
+            .filter(|(_, k)| !k.is_empty() && text[start..].starts_with(k.as_str()))
+            .filter(|(_, k)| {
+                boundary == MatchBoundary::Any
+                    || !word(before) && !word(text[start + k.len()..].chars().next())
+            })
+            .max_by_key(|(_, k)| k.len());
+        match longest {
+            Some((id, k)) => {
+                out.push((start, start + k.len(), id as u64));
+                start += k.len();
+            }
+            None => start += text[start..].chars().next().unwrap().len_utf8(),
+        }
+    }
+    out
+}
+
+proptest! {
+    /// `for_each_match` on both indexes that offer it against [`naive_matches`], under both
+    /// boundaries, on texts past the 256 bytes where the double array decodes into the heap too.
+    #[test]
+    fn matches_agree_with_the_naive_scan(
+        keys in prop::collection::vec(
+            prop::collection::vec(prop::sample::select(MATCH_CHARS.to_vec()), 0..5)
+                .prop_map(|cs| cs.into_iter().collect::<String>()),
+            0..24),
+        texts in prop::collection::vec(
+            prop::collection::vec(prop::sample::select(MATCH_CHARS.to_vec()), 0..40)
+                .prop_map(|cs| cs.into_iter().collect::<String>()),
+            1..6),
+    ) {
+        let si = StringIndex::build(&keys).unwrap();
+        let da = DoubleArrayIndex::build(&keys).unwrap();
+        let mut probes = texts.clone();
+        probes.push(keys.join(" "));
+        probes.push(texts.concat().repeat(8));
+        for q in &probes {
+            for boundary in [MatchBoundary::Any, MatchBoundary::Word] {
+                let want = naive_matches(&keys, q, boundary);
+                let mut got = Vec::new();
+                si.for_each_match(q, boundary, |s, e, id| got.push((s, e, id)));
+                prop_assert_eq!(&got, &want, "StringIndex, {:?} in {:?}", boundary, q);
+                got.clear();
+                da.for_each_match(q, boundary, |s, e, id| got.push((s, e, id)));
+                prop_assert_eq!(&got, &want, "DoubleArrayIndex, {:?} in {:?}", boundary, q);
+            }
+        }
     }
 }

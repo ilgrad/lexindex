@@ -1,0 +1,113 @@
+# bench/thp_mmap.py -- how much of a load_mmap-ed blob Linux maps with 2 MiB page-table entries, per filesystem
+# lexindex 5.0.0 at bfcc658, the tree clean but for bench/thp_mmap.py itself (committed beside this file),
+# 2026-11-15 23:16 +02:00, arz (Ryzen 7 5800HS, Zen 3, Fedora 44); kernel and THP settings as printed below.
+#
+# Counts only, no clock. Each state line is the Rss, FilePmdMapped and ShmemPmdMapped fields of
+# /proc/self/smaps for the one mapping of the blob, and addr%2MiB that mapping's start modulo 2 MiB: a
+# mapping of the file from offset 0 can be mapped 2 MiB at a time only where it is 0. The blob is a
+# PerfectHashIndex over domains-1000000.txt of bench/corpora.json (sha256 473b7f07...); its 7 whole 2 MiB
+# ranges, 14 336 kB, are the most that can be: the tail past the last one is mapped by 4 KiB pages.
+# States 1 and 4 run in a fresh process each; the program's docstring says what each state does.
+#
+# Filesystems: /dev/shm, a tmpfs at its default huge=never; btrfs on /home, a subvolume of the root
+# filesystem (one device, one filesystem: findmnt names the same UUID for / and /home); and two tmpfs
+# mounted huge=within_size and huge=always without root, inside an unprivileged user and mount namespace
+# (`unshare -rm`), where the mount is private to the namespace. ext4 and xfs were not run: no such mount
+# here, and a loop mount needs root.
+#
+# Commands, from the repository root (K = the corpus file):
+#   uv run --no-sync python bench/thp_mmap.py $K /dev/shm local/thp
+#   unshare -rm --propagation private sh -c "mount -t tmpfs -o size=256m,huge=within_size tmpfs /tmp/p51-sys1a/ws &&
+#     mount -t tmpfs -o size=256m,huge=always tmpfs /tmp/p51-sys1a/al &&
+#     uv run --no-sync python bench/thp_mmap.py $K /tmp/p51-sys1a/ws /tmp/p51-sys1a/al"
+# Three more runs on /dev/shm, the state lines only, are at the end.
+
+lexindex 5.0.0, Python 3.14.8
+Linux 7.3.3-200.fc44.x86_64, transparent_hugepage:
+   enabled=madvise, defrag=madvise, shmem_enabled=never, hugepages-2048kB/enabled=inherit, hugepages-2048kB/shmem_enabled=inherit
+keys: domains-1000000.txt, 1000000 keys
+== tmpfs on /dev/shm (rw,seclabel,nosuid,nodev,inode64,usrquota)
+   PerfectHashIndex over 1000000 keys: 15451258 bytes, 7 whole 2 MiB ranges
+   ceiling: 14336 kB
+1. load_mmap, as saved          : addr%2MiB=0x016000 Rss=15092 kB FilePmdMapped=0 kB ShmemPmdMapped=0 kB
+2. MADV_HUGEPAGE, first touch   : addr%2MiB=0x000000 Rss=15092 kB FilePmdMapped=0 kB ShmemPmdMapped=0 kB (madvise: ok)
+3. MADV_COLLAPSE, then touch    : addr%2MiB=0x143000 Rss=15092 kB FilePmdMapped=0 kB ShmemPmdMapped=0 kB (madvise: Invalid argument)
+4. load_mmap, after the collapse: addr%2MiB=0x016000 Rss=15092 kB FilePmdMapped=0 kB ShmemPmdMapped=0 kB
+== btrfs on /home (rw,seclabel,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=256,subvol=/home)
+   PerfectHashIndex over 1000000 keys: 15451258 bytes, 7 whole 2 MiB ranges
+   ceiling: 14336 kB
+1. load_mmap, as saved          : addr%2MiB=0x000000 Rss=15092 kB FilePmdMapped=0 kB ShmemPmdMapped=0 kB
+2. MADV_HUGEPAGE, first touch   : addr%2MiB=0x000000 Rss=15092 kB FilePmdMapped=0 kB ShmemPmdMapped=0 kB (madvise: ok)
+3. MADV_COLLAPSE, then touch    : addr%2MiB=0x000000 Rss=15092 kB FilePmdMapped=0 kB ShmemPmdMapped=0 kB (madvise: Invalid argument)
+4. load_mmap, after the collapse: addr%2MiB=0x000000 Rss=15092 kB FilePmdMapped=0 kB ShmemPmdMapped=0 kB
+
+lexindex 5.0.0, Python 3.14.8
+Linux 7.3.3-200.fc44.x86_64, transparent_hugepage:
+   enabled=madvise, defrag=madvise, shmem_enabled=never, hugepages-2048kB/enabled=inherit, hugepages-2048kB/shmem_enabled=inherit
+keys: domains-1000000.txt, 1000000 keys
+== tmpfs on /tmp/p51-sys1a/ws (rw,seclabel,relatime,size=262144k,uid=1000,gid=1000,inode64,huge=within_size)
+   PerfectHashIndex over 1000000 keys: 15451258 bytes, 7 whole 2 MiB ranges
+   ceiling: 14336 kB
+1. load_mmap, as saved          : addr%2MiB=0x000000 Rss=15092 kB FilePmdMapped=0 kB ShmemPmdMapped=12288 kB
+2. MADV_HUGEPAGE, first touch   : addr%2MiB=0x000000 Rss=15092 kB FilePmdMapped=0 kB ShmemPmdMapped=12288 kB (madvise: ok)
+3. MADV_COLLAPSE, then touch    : addr%2MiB=0x000000 Rss=15092 kB FilePmdMapped=0 kB ShmemPmdMapped=14336 kB (madvise: ok)
+4. load_mmap, after the collapse: addr%2MiB=0x000000 Rss=15092 kB FilePmdMapped=0 kB ShmemPmdMapped=14336 kB
+== tmpfs on /tmp/p51-sys1a/al (rw,seclabel,relatime,size=262144k,uid=1000,gid=1000,inode64,huge=always)
+   PerfectHashIndex over 1000000 keys: 15451258 bytes, 7 whole 2 MiB ranges
+   ceiling: 14336 kB
+1. load_mmap, as saved          : addr%2MiB=0x000000 Rss=15092 kB FilePmdMapped=0 kB ShmemPmdMapped=14336 kB
+2. MADV_HUGEPAGE, first touch   : addr%2MiB=0x000000 Rss=15092 kB FilePmdMapped=0 kB ShmemPmdMapped=14336 kB (madvise: ok)
+3. MADV_COLLAPSE, then touch    : addr%2MiB=0x000000 Rss=15092 kB FilePmdMapped=0 kB ShmemPmdMapped=14336 kB (madvise: ok)
+4. load_mmap, after the collapse: addr%2MiB=0x000000 Rss=15092 kB FilePmdMapped=0 kB ShmemPmdMapped=14336 kB
+
+# /dev/shm again, three runs, 23:19 +02:00
+-- repeat 1
+1. load_mmap, as saved          : addr%2MiB=0x043000 Rss=15092 kB FilePmdMapped=0 kB ShmemPmdMapped=0 kB
+2. MADV_HUGEPAGE, first touch   : addr%2MiB=0x000000 Rss=15092 kB FilePmdMapped=0 kB ShmemPmdMapped=0 kB (madvise: ok)
+3. MADV_COLLAPSE, then touch    : addr%2MiB=0x016000 Rss=15092 kB FilePmdMapped=0 kB ShmemPmdMapped=0 kB (madvise: Invalid argument)
+4. load_mmap, after the collapse: addr%2MiB=0x043000 Rss=15092 kB FilePmdMapped=0 kB ShmemPmdMapped=0 kB
+-- repeat 2
+1. load_mmap, as saved          : addr%2MiB=0x143000 Rss=15092 kB FilePmdMapped=0 kB ShmemPmdMapped=0 kB
+2. MADV_HUGEPAGE, first touch   : addr%2MiB=0x000000 Rss=15092 kB FilePmdMapped=0 kB ShmemPmdMapped=0 kB (madvise: ok)
+3. MADV_COLLAPSE, then touch    : addr%2MiB=0x043000 Rss=15092 kB FilePmdMapped=0 kB ShmemPmdMapped=0 kB (madvise: Invalid argument)
+4. load_mmap, after the collapse: addr%2MiB=0x016000 Rss=15092 kB FilePmdMapped=0 kB ShmemPmdMapped=0 kB
+-- repeat 3
+1. load_mmap, as saved          : addr%2MiB=0x143000 Rss=15092 kB FilePmdMapped=0 kB ShmemPmdMapped=0 kB
+2. MADV_HUGEPAGE, first touch   : addr%2MiB=0x000000 Rss=15092 kB FilePmdMapped=0 kB ShmemPmdMapped=0 kB (madvise: ok)
+3. MADV_COLLAPSE, then touch    : addr%2MiB=0x043000 Rss=15092 kB FilePmdMapped=0 kB ShmemPmdMapped=0 kB (madvise: Invalid argument)
+4. load_mmap, after the collapse: addr%2MiB=0x143000 Rss=15092 kB FilePmdMapped=0 kB ShmemPmdMapped=0 kB
+
+# The usage guide's snippet, as printed there, on a fresh tmpfs mounted huge=within_size (no size=) in an
+# unprivileged namespace, with /srv/lexindex replaced by that mount; after load_mmap and every key looked up,
+# the process ran the guide's grep over its own /proc/<pid>/smaps:
+#   path = "/srv/lexindex/catalog.bix"
+#   lexindex.PerfectHashIndex(keys).save(path)
+#   with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ) as m:
+#       m.madvise(25)  # MADV_COLLAPSE (Linux 6.1+); Python's mmap module does not name it
+#   idx = lexindex.PerfectHashIndex.load_mmap(path)
+#   grep -A 25 catalog.bix /proc/<pid>/smaps | grep -E '^(Rss|FilePmdMapped|ShmemPmdMapped):'
+# Ten runs, 23:20-23:21 +02:00. The first raised at the madvise, OSError: [Errno 12] Cannot allocate memory
+# (MemFree read just after it: about 0.9 GB, swap in use). The other nine passed it, and the six whose
+# lines were kept printed the same three, Rss 15092 kB, ShmemPmdMapped 14336 kB, FilePmdMapped 0 kB; the
+# last five, as printed:
+-- run 1, 23:21:00, MemFree 2151096 kB
+Rss:               15092 kB
+ShmemPmdMapped:    14336 kB
+FilePmdMapped:         0 kB
+-- run 2, 23:21:03, MemFree 1834260 kB
+Rss:               15092 kB
+ShmemPmdMapped:    14336 kB
+FilePmdMapped:         0 kB
+-- run 3, 23:21:06, MemFree 1715132 kB
+Rss:               15092 kB
+ShmemPmdMapped:    14336 kB
+FilePmdMapped:         0 kB
+-- run 4, 23:21:07, MemFree 1266036 kB
+Rss:               15092 kB
+ShmemPmdMapped:    14336 kB
+FilePmdMapped:         0 kB
+-- run 5, 23:21:09, MemFree 973920 kB
+Rss:               15092 kB
+ShmemPmdMapped:    14336 kB
+FilePmdMapped:         0 kB
+# The same snippet on /dev/shm raised OSError: [Errno 22] Invalid argument at the madvise.

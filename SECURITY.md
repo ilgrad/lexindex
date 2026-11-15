@@ -132,11 +132,12 @@ unchecked for a slot below the count; and three builds
 for an instruction the x86-64 baseline lacks, whose one obligation is that the CPU has it — the
 perfect hash's `Remap::get_popcnt`, its remap lookup with `popcnt`, and the double array's
 `place_avx2` and `slots_malformed_avx2`, its build's placement and its load's slot check with AVX2.
-There are ninety-one `unsafe` blocks:
+There are ninety-four `unsafe` blocks:
 thirteen memory maps, counting the writable one `build_to_file` uses on
 a temporary file it created itself; seven in the huge-page allocator; eight that write into a `Vec`'s
 spare capacity and then extend it; eight unchecked loads inside the key hashes, where the index is in bounds by the length
-class that chose the load; four in `SharedBytes`, two of them cache prefetches; eleven
+class that chose the load; five in `SharedBytes`, three of them cache prefetches, one of those a
+`prfm` on aarch64 through `asm!`; eleven
 `get_unchecked` or `assume_init` reads across the perfect hash, the dictionary's stair and the
 phrase trie a `BDX3` build walks — four of them in the perfect hash's remap, past a check that the
 entry is below its length, on tables whose lengths and samples the loader has checked; twenty-one in
@@ -154,7 +155,7 @@ the same answers; one SSE2 compare over a transducer state's transitions, part o
 baseline, whose loads read sixteen bytes each of a window that holds sixteen or thirty-two; one
 more SSE2 compare, over a trie node's children while a merged arena is built from the caller's keys,
 whose load reads a slice of sixteen bytes; and
-twelve in the double array's walks, which read a slot, the code table
+fourteen in the double array's walks, which read a slot, the code table
 and a character of the text unchecked, and
 decode a text into buffers on the stack. A slot's bound is what the load's walk over every slot
 settles — no row runs past the array, no id past the keys — and a debug build checks every slot
@@ -162,18 +163,24 @@ read against the array's length, so the fuzz targets do that too. Four `unsafe i
 `SharedBytes` and `Pages` `Send` and `Sync` — the first reads, through its pointer, bytes that an immutable buffer or a read-only map
 owns; the second owns its table outright, as a `Vec` does — and `pages::Zeroed` is an
 `unsafe trait`, implemented for the four unsigned integers, whose all-zero bit pattern is a value.
-The `python` feature adds thirteen more blocks: twelve one-line calls from a `load_mmap*` binding
-into the `unsafe fn` of the same name, forwarding the same obligation to the Python caller, and
-one write of ids over a writable buffer the caller passed, past a check that they fit. The
+The `python` feature adds fifteen more blocks: twelve one-line calls from a `load_mmap*` binding
+into the `unsafe fn` of the same name, forwarding the same obligation to the Python caller;
+one write of ids over a writable buffer the caller passed, past a check that they fit; and two
+that borrow a batch key's UTF-8 from CPython (`PyUnicode_AsUTF8AndSize`) for as long as the tuple
+holding the keys lives, which a `str` never changes. The
 `capi` feature adds the eleven `unsafe extern "C"` functions that take a pointer, five internal
 `unsafe fn`s that read those pointers, and twenty-two `unsafe` blocks under them, each reading or
 writing memory the C caller vouched for in the function's `# Safety` line — the header carries it
 verbatim — after a null check on every function that has a status to report one in.
-`unsafe_op_in_unsafe_fn` is denied, so every one names its own justification. Miri and
+`unsafe_op_in_unsafe_fn` is denied, so every one names its own justification, and so is clippy's
+`undocumented_unsafe_blocks`, so each block and `unsafe impl` carries it in a `SAFETY` comment; a
+test recounts every number in this paragraph from the source. Miri and
 AddressSanitizer run weekly over the byte-range code and the C ABI, Miri also on a 32-bit
 target, and libFuzzer daily over the nine parsers a target can hold to a return value: `BCH9`,
-`BMP9`, `BMPA`, `BCL3`, `BDX3`, `BDX4`, `BDX5`, `BHD2` and `BDA1` — loaded and then queried, since a dictionary's
-block data is bounds-checked and a sidecar's rank clamped on the read rather than at load — `OVL2`/`OVL1`, and
+`BMP9`, `BMPA`, `BCL3`, `BDX3`, `BDX4`, `BDX5`, `BHD2` and `BDA1` — each loaded and then queried, since a dictionary's
+block data is bounds-checked, a sidecar's rank clamped, and a hash index's slot and a `BMPA` blob's
+ranks bounded on the read rather than at load; `BCL3`, whose one loader verifies the payload, also with both checksums
+recomputed, as anyone crafting a blob would — `OVL2`/`OVL1`, and
 the standalone `MPH3`/`MPH2`/`MPH1` from inside, each run
 starting from the
 corpus the last one left. `inspect` has a target of its own, since it reads a header of *any*

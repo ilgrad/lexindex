@@ -29,6 +29,7 @@ use std::mem::MaybeUninit;
 
 use crate::IndexError;
 use crate::blob::SharedBytes;
+use crate::matching::MatchBoundary;
 use crate::pages::Pages;
 
 /// `[magic 4][n u64][empty u64][slots u64][table u32][supp u32][max_label u32][payload u64]
@@ -1027,35 +1028,80 @@ impl DoubleArrayIndex {
         self.occurrences(text, |p, j, _, _, id| f(p, j, id));
     }
 
-    /// The occurrence walk, reporting every match in characters and in bytes: `f(first
-    /// character, one past the last, start byte, end byte, id)`.
+    /// The keys found in `text` by a leftmost-longest scan, as `f(start, end, id)` with the key
+    /// `&text[start..end]`: at each start the longest key wins, the scan goes on after its end,
+    /// and a start where no key begins moves one character on. The matches do not overlap and come
+    /// in text order; the empty key is never one. Under [`MatchBoundary::Word`] a match must also
+    /// begin and end beside a non-word character or an edge of the text, and the longest key that
+    /// does both wins.
+    ///
+    /// Each character is decoded and looked up once, as in
+    /// [`for_each_occurrence`](Self::for_each_occurrence); a walk from a start is still one load a
+    /// character, so the worst case is the text's length in characters times the longest key's,
+    /// reached by a text that keeps almost matching a long key.
+    ///
+    /// ```
+    /// use lexindex::{DoubleArrayIndex, MatchBoundary};
+    /// let idx = DoubleArrayIndex::build(["北京", "北京大学", "大学", "大学生"])?;
+    /// let mut found = Vec::new();
+    /// idx.for_each_match("北京大学生", MatchBoundary::Any, |start, end, id| found.push((start, end, id)));
+    /// assert_eq!(found, [(0, 12, 1)]);
+    /// found.clear();
+    /// let idx = DoubleArrayIndex::build(["new", "new york", "york", "or"])?;
+    /// idx.for_each_match("new york or newark", MatchBoundary::Word, |s, e, id| found.push((s, e, id)));
+    /// assert_eq!(found, [(0, 8, 1), (9, 11, 2)]);
+    /// # Ok::<(), lexindex::IndexError>(())
+    /// ```
+    #[inline]
+    pub fn for_each_match(
+        &self,
+        text: &str,
+        boundary: MatchBoundary,
+        mut f: impl FnMut(usize, usize, u64),
+    ) {
+        self.matches(text, boundary, |_, _, start, end, id| f(start, end, id));
+    }
+
+    /// [`for_each_match`](Self::for_each_match) as `f(start_char, end_char, id)`, the offsets a
+    /// Python `str` is indexed by.
+    #[cfg(feature = "python")]
+    pub(crate) fn for_each_match_in_chars(
+        &self,
+        text: &str,
+        boundary: MatchBoundary,
+        mut f: impl FnMut(usize, usize, u64),
+    ) {
+        self.matches(text, boundary, |p, j, _, _, id| f(p, j, id));
+    }
+
+    /// `walk(labels, ends)` over `text` decoded once: `labels[c]` is the label of character `c` and
+    /// `labels[n]` a final 0, where every walk ends at the latest; `ends[c]` is the byte where
+    /// character `c` starts and `ends[n]` the text's length.
     #[inline(always)]
-    fn occurrences(&self, text: &str, f: impl FnMut(usize, usize, usize, usize, u64)) {
+    fn decoded(&self, text: &str, walk: impl FnOnce(&[u16], &[usize])) {
         if text.len() <= STACK_TEXT {
             let mut labels = [MaybeUninit::<u16>::uninit(); STACK_TEXT + 1];
             let mut ends = [MaybeUninit::<usize>::uninit(); STACK_TEXT + 1];
-            self.occurrences_with(text, &mut labels, &mut ends, f);
+            let (labels, ends) = self.decode_into(text, &mut labels, &mut ends);
+            walk(labels, ends);
         } else {
             let mut labels = Vec::<u16>::with_capacity(text.len() + 1);
             let mut ends = Vec::<usize>::with_capacity(text.len() + 1);
-            self.occurrences_with(
-                text,
-                labels.spare_capacity_mut(),
-                ends.spare_capacity_mut(),
-                f,
-            );
+            let (labels, ends) =
+                self.decode_into(text, labels.spare_capacity_mut(), ends.spare_capacity_mut());
+            walk(labels, ends);
         }
     }
 
-    /// The walk over buffers of at least `text.len() + 1` entries each.
+    /// [`decoded`](Self::decoded)'s two arrays, written into buffers of at least `text.len() + 1`
+    /// entries each.
     #[inline(always)]
-    fn occurrences_with(
+    fn decode_into<'a>(
         &self,
         text: &str,
-        labels: &mut [MaybeUninit<u16>],
-        ends: &mut [MaybeUninit<usize>],
-        mut f: impl FnMut(usize, usize, usize, usize, u64),
-    ) {
+        labels: &'a mut [MaybeUninit<u16>],
+        ends: &'a mut [MaybeUninit<usize>],
+    ) -> (&'a [u16], &'a [usize]) {
         let b = text.as_bytes();
         assert!(labels.len() > b.len() && ends.len() > b.len());
         let (table, table_len) = (self.table.as_ptr(), self.table.len() / 2);
@@ -1079,39 +1125,99 @@ impl DoubleArrayIndex {
         // Every walk ends on this label at the latest.
         labels[n].write(0);
         // SAFETY: the first `n + 1` entries of both are written above.
-        let (labels, ends) = unsafe {
+        unsafe {
             (
                 std::slice::from_raw_parts(labels.as_ptr().cast::<u16>(), n + 1),
                 std::slice::from_raw_parts(ends.as_ptr().cast::<usize>(), n + 1),
             )
-        };
-        let (slots, n_slots) = (self.slots.as_ptr(), self.slots.len() / 8);
-        for p in 0..n {
-            let mut base = 0usize;
-            let mut j = p;
-            loop {
-                // SAFETY: a walk from `p` stops at the final 0 label at the latest, so `j <= n`.
-                let x = u64::from(unsafe { *labels.get_unchecked(j) });
-                if x == 0 {
-                    break;
-                }
-                // SAFETY: as in `id`.
-                let v = unsafe { slot(slots, n_slots, base + x as usize) };
-                if v & LABEL_MASK != x {
-                    break;
-                }
-                j += 1;
-                if v & WORD != 0 {
-                    // SAFETY: `p < j <= n`, and `ends` has `n + 1` entries.
-                    let (start, end) = unsafe { (*ends.get_unchecked(p), *ends.get_unchecked(j)) };
-                    f(p, j, start, end, v >> ID_SHIFT);
-                }
-                if v & LEAF != 0 {
-                    break;
-                }
-                base = ((v >> BASE_SHIFT) & BASE_MASK) as usize;
-            }
         }
+    }
+
+    /// The occurrence walk, reporting every match in characters and in bytes: `f(first
+    /// character, one past the last, start byte, end byte, id)`.
+    #[inline(always)]
+    fn occurrences(&self, text: &str, mut f: impl FnMut(usize, usize, usize, usize, u64)) {
+        self.decoded(text, |labels, ends| {
+            let n = labels.len() - 1;
+            let (slots, n_slots) = (self.slots.as_ptr(), self.slots.len() / 8);
+            for p in 0..n {
+                let mut base = 0usize;
+                let mut j = p;
+                loop {
+                    // SAFETY: a walk from `p` stops at the final 0 label at the latest, so `j <= n`.
+                    let x = u64::from(unsafe { *labels.get_unchecked(j) });
+                    if x == 0 {
+                        break;
+                    }
+                    // SAFETY: as in `id`.
+                    let v = unsafe { slot(slots, n_slots, base + x as usize) };
+                    if v & LABEL_MASK != x {
+                        break;
+                    }
+                    j += 1;
+                    if v & WORD != 0 {
+                        // SAFETY: `p < j <= n`, and `ends` has `n + 1` entries.
+                        let (start, end) =
+                            unsafe { (*ends.get_unchecked(p), *ends.get_unchecked(j)) };
+                        f(p, j, start, end, v >> ID_SHIFT);
+                    }
+                    if v & LEAF != 0 {
+                        break;
+                    }
+                    base = ((v >> BASE_SHIFT) & BASE_MASK) as usize;
+                }
+            }
+        });
+    }
+
+    /// The leftmost-longest walk over the decoded text, reporting each match in characters and in
+    /// bytes, as [`occurrences`](Self::occurrences) does.
+    #[inline(always)]
+    fn matches(
+        &self,
+        text: &str,
+        boundary: MatchBoundary,
+        mut f: impl FnMut(usize, usize, usize, usize, u64),
+    ) {
+        self.decoded(text, |labels, ends| {
+            let n = labels.len() - 1;
+            let (slots, n_slots) = (self.slots.as_ptr(), self.slots.len() / 8);
+            let mut p = 0;
+            while p < n {
+                let mut longest = None;
+                if boundary.opens(text, ends[p]) {
+                    let mut base = 0usize;
+                    let mut j = p;
+                    loop {
+                        // SAFETY: as in `occurrences`.
+                        let x = u64::from(unsafe { *labels.get_unchecked(j) });
+                        if x == 0 {
+                            break;
+                        }
+                        // SAFETY: as in `id`.
+                        let v = unsafe { slot(slots, n_slots, base + x as usize) };
+                        if v & LABEL_MASK != x {
+                            break;
+                        }
+                        j += 1;
+                        if v & WORD != 0 && boundary.closes(text, ends[j]) {
+                            longest = Some((j, v >> ID_SHIFT));
+                        }
+                        if v & LEAF != 0 {
+                            break;
+                        }
+                        base = ((v >> BASE_SHIFT) & BASE_MASK) as usize;
+                    }
+                }
+                match longest {
+                    Some((j, id)) => {
+                        f(p, j, ends[p], ends[j], id);
+                        p = j;
+                    }
+                    None => p += 1,
+                }
+            }
+        });
     }
 
     /// Serialise to `[magic "BDA1"][n u64][empty u64][slots u64][table u32][supp u32]
@@ -1186,8 +1292,9 @@ impl DoubleArrayIndex {
     ///
     /// The probes are spelled from the blob's own characters, so that the walks go past the root:
     /// every id inside `[0, n)`, every match ending on a character boundary after the one before
-    /// it, the occurrence walk agreeing with the prefix walk from every character, and the blob
-    /// written back byte for byte.
+    /// it, the occurrence walk agreeing with the prefix walk from every character, the
+    /// leftmost-longest walk with the prefix walk from each start it reaches, under both
+    /// boundaries, and the blob written back byte for byte.
     #[cfg(feature = "fuzzing")]
     pub(crate) fn fuzz_load_and_query(bytes: &[u8]) -> bool {
         let checked = Self::from_bytes(bytes).ok();
@@ -1245,6 +1352,15 @@ impl DoubleArrayIndex {
                 let mut got = Vec::new();
                 idx.for_each_occurrence(q, |start, end, id| got.push((start, end, id)));
                 assert_eq!(got, want, "occurrences in {q:?}");
+                for boundary in [MatchBoundary::Any, MatchBoundary::Word] {
+                    let mut want = Vec::new();
+                    crate::matching::leftmost_longest(idx, q, boundary, |start, end, id| {
+                        want.push((start, end, id));
+                    });
+                    let mut got = Vec::new();
+                    idx.for_each_match(q, boundary, |start, end, id| got.push((start, end, id)));
+                    assert_eq!(got, want, "{boundary:?} matches in {q:?}");
+                }
             }
         }
         checked.is_some()
@@ -1355,6 +1471,15 @@ impl DoubleArrayIndex {
             n,
             empty,
         })
+    }
+}
+
+/// The prefix walk the leftmost-longest scan of [`StringIndex`](crate::StringIndex) runs, as the
+/// reference the double array's own scan is checked against.
+#[cfg(any(test, feature = "fuzzing"))]
+impl crate::matching::PrefixWalk for DoubleArrayIndex {
+    fn prefixes(&self, query: &str, f: impl FnMut(usize, u64)) {
+        self.for_each_common_prefix(query, f);
     }
 }
 

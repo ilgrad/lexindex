@@ -6,9 +6,10 @@
 //! array and an id below the key count, which is what lets the walks read the slots without a
 //! bounds check. The shim loads both ways, with the payload checksum and without it as `load_mmap`
 //! does, and queries with probes spelled from the blob's own characters: ids inside `[0, n)`,
-//! prefix matches in order on character boundaries, and the occurrence walk equal to the prefix
-//! walk from every character. A panic, a hang or an out-of-bounds read is a bug; a rejection is the
-//! expected outcome for almost every input.
+//! prefix matches in order on character boundaries, the occurrence walk equal to the prefix walk
+//! from every character, and the leftmost-longest walk equal to the prefix walk from each start it
+//! reaches, with and without the word boundary. A panic, a hang or an out-of-bounds read is a bug;
+//! a rejection is the expected outcome for almost every input.
 
 #![no_main]
 

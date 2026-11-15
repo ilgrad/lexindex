@@ -11,9 +11,21 @@
 
 **Compact, immutable string ↔ id indexes for huge catalogs**, with a Rust core, Python bindings and a C ABI.
 Build once over a set of strings — entity names, document keys, vocabulary terms, cluster labels —
-persist a flat blob, and query it many times, memory-mapped where the structure allows. Pairs with
-[`betula-cluster`](https://github.com/ilgrad/betula-cluster) (string ids ↔ cluster ids, both ways)
-but stands on its own.
+persist a flat blob, and query it many times, memory-mapped where the structure allows. Three uses:
+
+- **A string ↔ id dictionary that is a file.** The same keys give the same ids in every process and
+  on every machine, and each worker maps the one file rather than building or unpickling a copy of
+  its own ([recipes](https://ilgrad.github.io/lexindex/cookbook/)).
+- **A lexicon matched against running text.** Every key at every position of a text, one load a
+  character, Chinese included
+  ([coming from pyahocorasick or flashtext](https://ilgrad.github.io/lexindex/from-aho-corasick/)).
+- **A static trie that installs everywhere.** Prefix, range, longest-prefix and fuzzy queries over a
+  fixed key set, from one `abi3` wheel for every CPython from 3.11 and wheels for free-threaded
+  3.14t and 3.15t, with no runtime dependencies
+  ([coming from marisa-trie, datrie or DAWG](https://ilgrad.github.io/lexindex/from-tries/)).
+
+Pairs with [`betula-cluster`](https://github.com/ilgrad/betula-cluster) (string ids ↔ cluster ids,
+both ways) but stands on its own.
 
 [![lexindex against the smallest trie anyone else built, on thirteen corpora at a million keys: smaller on all thirteen](https://raw.githubusercontent.com/ilgrad/lexindex/main/docs/assets/frontier-1m.svg)](https://ilgrad.github.io/lexindex/benchmarks/#the-research-frontier-measured)
 
@@ -21,9 +33,9 @@ but stands on its own.
 structures at the configurations the campaign times, and MARISA at its smallest — 1 to 32 tries
 under the tiny cache, untimed. The protocol,
 the ten-million-key table and every other structure are in [the benchmarks](https://ilgrad.github.io/lexindex/benchmarks/#the-research-frontier-measured).
-The figure is the size axis: lexindex's smallest index wins it on all thirteen by file, by 3.5 % on
-`paths`, where the opt-in `labels=True` build takes it, and on all thirteen once both are mapped, by
-2.9 % there; a mapped `DictIndex` also holds the 0.02–0.29 bytes a key of tables it derives at load,
+The figure is the size axis: lexindex's smallest index wins it on <!-- count: marisa-floor bench/results/marisa-floor-1m-2026-11-05-arz-4cb6401.json by=file -->all thirteen<!-- /count --> by file,
+by <!-- count: marisa-floor bench/results/marisa-floor-1m-2026-11-05-arz-4cb6401.json by=file show=margin -->3.5 % on `paths`<!-- /count -->, where the opt-in `labels=True` build takes it,
+and on <!-- count: marisa-floor bench/results/marisa-floor-1m-2026-11-05-arz-4cb6401.json by=mapped -->all thirteen<!-- /count --> once both are mapped, by <!-- count: marisa-floor bench/results/marisa-floor-1m-2026-11-05-arz-4cb6401.json by=mapped show=margin -->2.9 % on `paths`<!-- /count -->; a mapped `DictIndex` also holds the 0.02–0.29 bytes a key of tables it derives at load,
 [counted beside MARISA's](https://ilgrad.github.io/lexindex/benchmarks/#marisa-at-its-smallest).
 **On the latency axis `HashedDictIndex` wins outright:** the same dictionary with its `id` answered
 by a perfect hash is 4.0× to 8.6× faster than XCDAT 15, the fastest trie measured, in a free loop,
@@ -48,7 +60,7 @@ none is quoted here without the others; every loss measured so far is listed
 | membership | exact | exact | `2^-bits` false positives ² | `2^-bits` false positives | none: closed vocabulary | exact | exact |
 | `Overlay` edits | ✅ | — | — | ✅ | — | ✅ | — |
 | zero-copy `load_mmap` | ✅ | ✅ ¹ | ✅ ¹ | ✅ | — | ✅ | ✅ |
-| **bytes/key**, 480 k English words | 5.95 | **2.62** | 5.24 · 6.24 at 8 bits | **1.24** · 0.74 at 4 bits | **0.24** | 9.25 | 24.42 · 15.62 on jieba's Chinese lexicon |
+| **bytes/key**, 480 k English words | 5.95 | **2.62** | 5.24 · 6.24 at 8 bits | **1.24** · 0.74 at 4 bits | **0.24** | 9.25 | 24.41 · 15.62 on jieba's Chinese lexicon |
 | `id`, 1 M word bigrams | 256 ns | 383 ns | 82 ns · `id_unchecked` 71 | 68 ns | the bare perfect hash | 107 ns · `id_unchecked` 56 | 221 ns |
 | Cargo feature | — | — | `mph` | `mph` (default) | `mph` | `mph` | — |
 
@@ -128,9 +140,12 @@ retires an id on all three, keeps every id stable, and folds the edits into a fr
 new key the next id after the base, which is exactly what `DictIndex`, `HashedDictIndex` and
 `DoubleArrayIndex` cannot accept — their ids *are* the lexicographic rank, and a key added in the
 middle of the order would not get one — and `ClosedHashIndex` has no membership to ask, so there is
-no "already in the base" for an overlay to test against. CI builds the default features and the
-`fst`-only set for 32-bit x86, and the `fst`-only set and `mph` alone for `wasm32-unknown-unknown`
-(leave `mmap` off there — nothing to map).
+no "already in the base" for an overlay to test against. CI type-checks (`cargo check`) the
+default features and the `fst`-only set for 32-bit x86, and the `fst`-only set and `mph` alone for
+`wasm32-unknown-unknown` (leave `mmap` off there — nothing to map); it runs nothing on either, and
+checks neither the `python` nor the `capi` feature there. A WebAssembly module has no file to map,
+so it carries its dictionary in its own image
+([`include_bytes!`](https://ilgrad.github.io/lexindex/cookbook/#a-dictionary-compiled-into-a-rust-binary)).
 
 ## Install
 
@@ -190,6 +205,7 @@ interface, including batched lookups into NumPy and Arrow buffers and free-threa
 cluster` and `cluster → string ids` are both one lookup
 ([runnable](https://github.com/ilgrad/lexindex/blob/main/examples/bridge_clustering.py)):
 
+<!-- not run: an outline over the reader's own documents, embeddings and clustering -->
 ```python
 idx = PerfectHashIndex(doc_ids)                  # string id <-> dense [0, n) id
 matrix[idx.id(doc_id)] = embedding[doc_id]       # row index == lexindex id
@@ -202,6 +218,7 @@ members = [idx.key(int(r)) for r in (labels == cluster).nonzero()[0]]  # cluster
 threads, inside a lazy plan and under the streaming engine, without the GIL
 ([the plugin](https://ilgrad.github.io/lexindex/polars/)):
 
+<!-- fence setup: import lexindex as lx, polars as pl; lx.DictIndex(["a", "b"]).save("tracks.bdx"); df = pl.DataFrame({"track": ["a", "c"]}) -->
 ```python
 import lexindex_polars  # noqa: F401  -- the import registers the namespace
 
@@ -344,7 +361,7 @@ One line each; the sections are in [the design notes](https://ilgrad.github.io/l
   the label a slot holds settles a step. Every row sits at the lowest base where it fits, the widest
   first, a wide row inside a window under the top once single children are left to fill the holes
   below, which keeps a build linear: 74 % of the slots are used on jieba's lexicon, 98 % on English
-  words.
+  words ([counted](https://github.com/ilgrad/lexindex/blob/main/bench/results/da-slots-2026-11-15-arz-a1d7cc9.json)).
 - **Keys are bytes.** No Unicode normalisation, case folding or collation: normalise (NFC/NFKC,
   casefold) before building *and* before querying if the application needs it.
 - **Every build is deterministic.** The same keys give the same blob, byte for byte, on any machine
@@ -424,8 +441,9 @@ with how much the keys share, which one word list cannot show.</sub>
 
 Two claims, scoped to libraries a Python or Rust project can install. The research-grade C++
 frontier has no binding, so it is measured in a harness of its own, on the C² paper's protocol:
-lexindex is on the size–latency front on all thirteen corpora at a million keys and all six at ten
-million, `DictIndex` is the smallest structure on twelve and five of them and `StringIndex` on
+lexindex is on the size–latency front on <!-- count: frontier bench/results/frontier-1m-2026-11-05-arz-ea82db8.json on=front who=lexindex -->all thirteen<!-- /count --> corpora at a million keys
+and <!-- count: frontier bench/results/frontier-10m-2026-11-05-arz-7b65814.json on=front who=lexindex -->all six<!-- /count --> at ten million, `DictIndex` is the smallest structure
+on <!-- count: frontier bench/results/frontier-1m-2026-11-05-arz-ea82db8.json on=size who=dict -->twelve<!-- /count --> and <!-- count: frontier bench/results/frontier-10m-2026-11-05-arz-7b65814.json on=size who=dict -->five<!-- /count --> of them and `StringIndex` on
 `numeric` — counting MARISA at its smallest, a configuration the campaign does not time — and
 `DictIndex` builds faster than every compressed trie there without labels, and `HashedDictIndex` answers `id` faster
 than every structure there on all nineteen while smaller than XCDAT, the fastest of them, on every one
@@ -444,7 +462,7 @@ answers too, and more cheaply. On this corpus `DictIndex` at its default block i
 `marisa-trie` while answering everything marisa does and `key(id)`, `lower_bound` and `range`
 besides ([how it was measured](https://ilgrad.github.io/lexindex/benchmarks/#against-other-rust-string-indexes)),
 and a trie's size swings 3× across corpora, so it was measured on all of them: at block 1024 it is
-smaller than MARISA at its smallest, the best of 1 to 32 tries, on every one of the thirteen at a
+smaller than MARISA at its smallest, the best of 1 to 32 tries, on <!-- count: marisa-floor bench/results/marisa-floor-1m-2026-11-05-arz-4cb6401.json by=file who=dict1024 -->all thirteen<!-- /count --> at a
 million keys, `paths` through the opt-in `labels=True` build
 ([MARISA at its smallest](https://ilgrad.github.io/lexindex/benchmarks/#marisa-at-its-smallest)).
 
@@ -462,8 +480,9 @@ says when two are too close to call or when the corpus is one its model cannot c
 keys it models from two draws of that size and lands within **1.6 % of the built `DictIndex` blob at
 the median and 8.3 % at worst**, over 23 corpora at the blocks then priced, 32, 256 and 1024, scored 2026-11-02;
 below it, it builds the candidates and reports what they weigh. `plan_file` does the same for a
-keys file **without ever holding it**: 0.27 GB of resident memory against 1.30 on a 925 MB path
-list when 4.0 measured it, and the same ladder to the byte. By hand, in decision order:
+keys file **without ever holding it**: 277 MiB of resident memory against 1 387 MiB for `plan` on a
+925 MB path list, and the same ladder to the byte ([counted](https://github.com/ilgrad/lexindex/blob/main/bench/results/plan-file-rss-2026-11-15-arz-7e28003.txt)). By hand, in decision
+order:
 
 - **Do the keys need to come back out, or be scanned in order?** Then the fingerprint indexes are
   out: `StringIndex` for prefix / range / fuzzy, `DictIndex` for exact `string ↔ rank` at 56 % less

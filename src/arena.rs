@@ -530,7 +530,7 @@ impl StringArena {
 
     /// Which of the four encodings this arena uses — for tests that must show they built the
     /// layout they say they are testing.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fuzzing"))]
     pub(crate) fn tag(&self) -> u8 {
         self.tag
     }
@@ -918,8 +918,9 @@ impl StringArena {
         i: usize,
         want: Option<u8>,
     ) -> Option<((usize, usize), u8)> {
-        // SAFETY: `i < n`, and the load counted `n` bytes of fingerprints under `F` in the prefix.
         let fp = if F == 1 {
+            // SAFETY: `i < n`, and the load counted `n` bytes of fingerprints under `F` in the
+            // prefix.
             unsafe { *bytes.get_unchecked(HEADER + PARAMS + i) }
         } else {
             0
@@ -970,8 +971,8 @@ impl StringArena {
         i: usize,
         want: Option<u8>,
     ) -> Option<((usize, usize), u8, u64)> {
-        // SAFETY: as in `merged_entry`.
         let fp = if F == 1 {
+            // SAFETY: as in `merged_entry`.
             unsafe { *bytes.get_unchecked(HEADER + PARAMS + i) }
         } else {
             0
@@ -3274,5 +3275,58 @@ mod tests {
         let mut blocked = StringArena::build(["apple", "banana"]).to_bytes();
         blocked[8] = BLOCK_U8 | WIDE_BASE;
         assert!(StringArena::from_bytes(&blocked).is_err());
+    }
+
+    /// A ranked arena answers each slot's rank, blocked with two-byte offsets and merged, with
+    /// fingerprints and without, as built and loaded back: `rank_if_holds` for the slot's own key
+    /// and not another, `rank_at` without a key, `None` past the slots. These are the layouts the
+    /// golden `BMPA` blobs do not hold, kept small, since the weekly Miri job runs `arena::`
+    /// big-endian and on 32 bits.
+    #[test]
+    fn a_ranked_arena_answers_its_ranks_in_every_layout() {
+        let long: Vec<String> = (0..200).map(|i| format!("{i:020}")).collect();
+        let short: Vec<String> = (0..40).map(|i| format!("k{i:02}")).collect();
+        let fps: Vec<u8> = (0..200).map(|i| i as u8 | 1).collect();
+        for with_fps in [false, true] {
+            let keys: Vec<&str> = long.iter().map(String::as_str).collect();
+            let ranks: Vec<u32> = (0..200).rev().collect();
+            let fp = with_fps.then_some(&fps[..200]);
+            let blocked = StringArena::build_exact_ranked(&keys, fp, &ranks);
+            assert_eq!(blocked.tag() & !FP, BLOCK_U16);
+            answers_ranks(&blocked, &keys, &ranks, fp);
+
+            let order: Vec<u32> = (0..40).rev().collect();
+            let keys: Vec<&str> = order.iter().map(|&k| short[k as usize].as_str()).collect();
+            let lens: Vec<u32> = keys.iter().map(|k| k.len() as u32).collect();
+            let fp = with_fps.then_some(&fps[..40]);
+            let merged =
+                StringArena::merged(&short, &order, &lens, fp, None, Some(&order)).unwrap();
+            assert_eq!(merged.tag() & !FP, MERGED);
+            answers_ranks(&merged, &keys, &order, fp);
+        }
+    }
+
+    fn answers_ranks(built: &StringArena, keys: &[&str], ranks: &[u32], fps: Option<&[u8]>) {
+        let loaded =
+            StringArena::from_shared(SharedBytes::copy_of(&built.to_bytes()), true).unwrap();
+        for arena in [built, &loaded] {
+            for (i, (key, &rank)) in keys.iter().zip(ranks).enumerate() {
+                assert_eq!(
+                    arena.rank_if_holds(i, key.as_bytes()),
+                    Some(rank),
+                    "slot {i}"
+                );
+                assert_eq!(arena.rank_if_holds(i, b"absent"), None, "slot {i}");
+                assert_eq!(arena.rank_at(i), Some(rank), "slot {i}");
+                let span = arena.span_in::<true>(i).unwrap();
+                assert_eq!(arena.str_at(span), Some(*key), "slot {i}");
+                if let Some(fps) = fps {
+                    let key = key.as_bytes();
+                    assert_eq!(arena.rank_if_holds_matching(i, key, fps[i]), Some(rank));
+                    assert_eq!(arena.rank_if_holds_matching(i, key, !fps[i]), None);
+                }
+            }
+            assert_eq!(arena.rank_at(keys.len()), None);
+        }
     }
 }

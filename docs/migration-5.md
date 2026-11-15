@@ -28,7 +28,7 @@ A key the index never held now has to be answered as one, so a bare `plan` leave
 `CompactHashIndex` and `ClosedHashIndex`. In 4.x, Rust and Python assumed a closed vocabulary and the
 command line assumed an open one, so the same keys could get different answers.
 
-```rust
+```ignore
 // 4.x
 let open = plan(&keys, Needs::default().exact())?;
 let closed = plan(&keys, Needs::default())?;
@@ -38,6 +38,7 @@ let open = plan(&keys, Needs::default())?;
 let closed = plan(&keys, Needs::default().closed_vocabulary())?;
 ```
 
+<!-- not run: the 4.x and the 5.0 calls side by side -->
 ```python
 # 4.x
 opened = lexindex.plan(keys, exact=True)
@@ -63,7 +64,7 @@ and no error: add `closed_vocabulary` if every key it will ask about is in `keys
 is `#[non_exhaustive]`: a `match` needs a wildcard arm, and that arm is where a kind this program
 cannot build is said out loud.
 
-```rust
+```ignore
 // 4.x
 let index = match plan(&keys, needs)?.best().kind {
     Kind::Compact => build_compact(&keys)?,
@@ -100,7 +101,7 @@ priced at `id_unchecked`.
 `#[non_exhaustive]` takes away struct literals and `..` updates outside the crate, and asks a pattern
 for `..`. The builders are the way in, and reading a field is unchanged.
 
-```rust
+```ignore
 // 4.x
 let needs = Needs { prefix: true, ..Needs::default() };
 let Estimate { kind, bytes, block, measured } = plan.best();
@@ -117,7 +118,7 @@ let Estimate { kind, bytes, block, measured, .. } = plan.best();
 and `--common-prefix` are new, and a `Workload` with `common_prefix` or `longest_prefix` weights now
 implies that need rather than `prefix`.
 
-```rust
+```ignore
 // 4.x: `Plan::needs()` of such a workload read `prefix`
 assert!(p.needs().prefix);
 
@@ -128,6 +129,9 @@ assert!(p.needs().common_prefix);
 ## What a plan tells you beside the winner
 
 ```rust
+use lexindex::{plan, Needs};
+let keys = ["apple", "banana", "cherry"];
+
 let p = plan(&keys, Needs::default().closed_vocabulary())?;
 let best = p.best();
 println!("{:?} at {:?} keys a microblock", best.block, best.micro);
@@ -136,8 +140,10 @@ println!("{:.1} s to build, on one machine's numbers", best.build_secs);
 for row in p.pareto() {
     println!("{} {} bytes, {:.0} ns", row.kind.name(), row.bytes, p.nanos(&row));
 }
+Ok::<(), lexindex::IndexError>(())
 ```
 
+<!-- fence setup: import lexindex; keys = ["apple", "banana", "cherry"] -->
 ```python
 p = lexindex.plan(keys, closed_vocabulary=True)
 p["best"]["micro"], p["best"]["resident_bytes"], p["best"]["build_secs"]
@@ -170,7 +176,7 @@ id and took a real key with it. That was documented; now it cannot be written. `
 `Overlay<I: OverlayExact>`, which `StringIndex` and `PerfectHashIndex` implement. `retire_id` stays
 on every base, and takes the id `add` handed back.
 
-```rust
+```ignore
 // 4.x
 let mut ov = Overlay::new(CompactHashIndex::build(&keys, 4)?);
 ov.add("typo");
@@ -184,6 +190,7 @@ ov.retire_id(typo);
 
 Python has no compile time, so the same call raises a `TypeError` that names the base:
 
+<!-- not run: the 5.0 call that raises the TypeError it describes -->
 ```python
 ov = lexindex.Overlay(lexindex.CompactHashIndex(keys, fingerprint_bits=32))
 typo = ov.add("typo")
@@ -203,7 +210,7 @@ does not exist, more keys than an index numbers, a double array past its slots a
 failed part way through all answer `Build`, which is no longer behind the `mph` feature: the ordered
 indexes refuse builds too.
 
-```rust
+```ignore
 // 4.x
 match DictIndex::build_with_block(&keys, block) {
     Err(IndexError::Format(why)) => refuse(why),
@@ -292,6 +299,7 @@ same `keys.txt`.
 A `PerfectHashIndex` gives every key a new id. The dump is in old-id order, so a line's number is
 the key's old id, and a program that stored ids can build its map from that:
 
+<!-- fence setup: import lexindex; open("keys.txt", "w", encoding="utf-8").write("apple\nbanana\n"); lexindex.PerfectHashIndex(["apple", "banana"]).save("new.blob") -->
 ```python
 new = lexindex.PerfectHashIndex.load("new.blob")
 new_id = [new.id(line.rstrip("\n")) for line in open("keys.txt", encoding="utf-8", newline="\n")]

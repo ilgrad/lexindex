@@ -724,6 +724,32 @@ pub struct Mphf {
     table: V2,
 }
 
+#[cfg(feature = "fuzzing")]
+impl Mphf {
+    /// This function with one remap entry set to a boundary value -- 0, n - 1, n, n + 1,
+    /// `u32::MAX` -- and the entries re-sorted around it, for every entry and value: what a crafted
+    /// remap can say while its encoding stays well formed. A random mutation of the encoded bits
+    /// almost never lands on one of these.
+    pub(crate) fn with_remap_boundaries(&self) -> Vec<Mphf> {
+        let t = &self.table;
+        let values: Vec<u64> = (0..t.remap.len).map(|j| t.remap.get(j)).collect();
+        let mut out = Vec::new();
+        for j in 0..values.len() {
+            for v in [0, t.n.saturating_sub(1), t.n, t.n + 1, u64::from(u32::MAX)] {
+                let mut vs = values.clone();
+                vs[j] = v;
+                vs.sort_unstable();
+                if let Ok(remap) = Remap::encode(&vs, t.n.max(v + 1)) {
+                    let mut f = self.clone();
+                    f.table.remap = remap;
+                    out.push(f);
+                }
+            }
+        }
+        out
+    }
+}
+
 /// One bumping level: a seed per bucket over the keys it was handed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Level {
@@ -4528,6 +4554,18 @@ mod tests {
         assert!((0..far.len()).all(|j| remap.get(j as u64) == far[j]));
     }
 
+    /// Five low bits a value, which do not divide a word, so some values' low bits begin in one
+    /// word and end in the next: small enough for Miri, which the test above is not.
+    #[test]
+    fn low_bits_that_straddle_a_word_read_back() {
+        let values: Vec<u64> = (0..300).map(|i| i * 32 + i * 7 % 32).collect();
+        let u = 300 << 5;
+        let remap = Remap::encode(&values, u).expect("encode");
+        assert!(remap.validate(u));
+        assert_eq!(remap.low_bits, 5);
+        assert!((0..values.len()).all(|j| remap.get(j as u64) == values[j]));
+    }
+
     /// A real table's remap is the gapless sequence: one value per value of the levels below the
     /// first and of the tail, non-decreasing, one step per key the first level bumped, and every
     /// step onto a hole the first level left.
@@ -4629,43 +4667,51 @@ mod tests {
         ];
         for (name, hs) in cases {
             let buckets = Level::shape(hs.len() as u64, Geometry::Mph3).buckets;
-            let starts = chunk_starts(buckets, false);
-            let chunk = ChunkOf::new(&starts, buckets);
-            assert!(
-                (0..buckets).all(|b| chunk.of(b) == starts.partition_point(|&s| s <= b) - 1),
-                "{name}: a bucket in the wrong chunk"
-            );
-            let mut by_chunk = hs.clone();
-            by_chunk.sort_by_key(|&h| chunk.of(bucket_of(h, buckets)));
-            for threads in [1, 5] {
-                let feed = Feed::new(Source::Unsorted(&hs), &starts, buckets, threads);
-                let (mut buf, mut start) = (Vec::new(), vec![7u32; CHUNK as usize + 2]);
-                let from =
-                    |k: usize| by_chunk.partition_point(|&h| chunk.of(bucket_of(h, buckets)) < k);
-                for k in 0..starts.len() {
-                    let (got, keys) = feed
-                        .next(&starts, buckets, &mut buf, &mut start)
-                        .expect("a chunk");
-                    let first = starts[k];
-                    let buckets_in =
-                        (starts.get(k + 1).copied().unwrap_or(buckets) - first) as usize;
-                    let mut ours = by_chunk[from(k)..from(k + 1)].to_vec();
-                    ours.sort_by_key(|&h| bucket_of(h, buckets));
-                    let mut ends = vec![0u32; buckets_in];
-                    bucket_ends(&ours, 0, buckets, first, &mut ends);
-                    assert!(
-                        got == k
-                            && keys == ours
-                            && start[0] == 0
-                            && start[1..=buckets_in] == ends[..],
-                        "{name}, {threads} threads, chunk {k}: not grouped in order, or its offsets"
-                    );
-                }
+            grouped_by_bucket(name, &hs, buckets, &chunk_starts(buckets, false));
+        }
+    }
+
+    /// The same on a few hundred keys over chunks cut by hand, four of them so four groups: small
+    /// enough for Miri, which checks the shards' writes into the marks and the copy that start
+    /// out unwritten.
+    #[test]
+    fn a_few_keys_in_four_groups_are_grouped_by_bucket() {
+        let hs: Vec<u64> = (0..300).map(mix).collect();
+        grouped_by_bucket("four groups", &hs, 64, &[0, 16, 32, 48]);
+    }
+
+    fn grouped_by_bucket(name: &str, hs: &[u64], buckets: u64, starts: &[u64]) {
+        let chunk = ChunkOf::new(starts, buckets);
+        assert!(
+            (0..buckets).all(|b| chunk.of(b) == starts.partition_point(|&s| s <= b) - 1),
+            "{name}: a bucket in the wrong chunk"
+        );
+        let mut by_chunk = hs.to_vec();
+        by_chunk.sort_by_key(|&h| chunk.of(bucket_of(h, buckets)));
+        for threads in [1, 5] {
+            let feed = Feed::new(Source::Unsorted(hs), starts, buckets, threads);
+            let (mut buf, mut start) = (Vec::new(), vec![7u32; CHUNK as usize + 2]);
+            let from =
+                |k: usize| by_chunk.partition_point(|&h| chunk.of(bucket_of(h, buckets)) < k);
+            for k in 0..starts.len() {
+                let (got, keys) = feed
+                    .next(starts, buckets, &mut buf, &mut start)
+                    .expect("a chunk");
+                let first = starts[k];
+                let buckets_in = (starts.get(k + 1).copied().unwrap_or(buckets) - first) as usize;
+                let mut ours = by_chunk[from(k)..from(k + 1)].to_vec();
+                ours.sort_by_key(|&h| bucket_of(h, buckets));
+                let mut ends = vec![0u32; buckets_in];
+                bucket_ends(&ours, 0, buckets, first, &mut ends);
                 assert!(
-                    feed.next(&starts, buckets, &mut buf, &mut start).is_none(),
-                    "{name}, {threads} threads: a chunk past the last"
+                    got == k && keys == ours && start[0] == 0 && start[1..=buckets_in] == ends[..],
+                    "{name}, {threads} threads, chunk {k}: not grouped in order, or its offsets"
                 );
             }
+            assert!(
+                feed.next(starts, buckets, &mut buf, &mut start).is_none(),
+                "{name}, {threads} threads: a chunk past the last"
+            );
         }
     }
 

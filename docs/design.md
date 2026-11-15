@@ -10,6 +10,29 @@ are compared as UTF-8 byte strings, and "character" means a Unicode scalar value
 `subsequence`, and ordering is byte order, not any locale's. Normalise (NFC/NFKC, casefold) before
 building *and* before querying if the application needs it.
 
+**Keys that are not UTF-8 go to the two indexes that store no key.** `CompactHashIndex` and
+`ClosedHashIndex` take keys of any bytes — `build_bits_bytes` and `build_bytes`, the `_bytes`
+lookups, `bytes` in Python — since the key hash reads bytes and nothing else ever sees the key. A
+`&str` key hashes as its UTF-8, so a key built one way answers the other and the blob is the same;
+no format changed, as their loaders never read a key. The five kinds that store keys take `str`
+only, and each would need more than a signature to take bytes:
+
+- `StringIndex`. The transducer is over bytes already, but `key`, `prefix`, `range` and the
+  iterators hand out `String`, and `from_untrusted_bytes` refuses a transducer whose paths do not
+  spell UTF-8, which is what lets them. `fuzzy` and `subsequence` count characters.
+- `DictIndex` and `HashedDictIndex`. The blocks are front-coded bytes, but the character code of a
+  `BDX4` blob respells keys by character, and `key` hands out `String`.
+- `PerfectHashIndex`. The arena holds bytes, and each entry is checked to be UTF-8 before it is
+  handed out as a `&str`.
+- `DoubleArrayIndex`. A label is a character numbered through a code table; bytes would be an
+  alphabet of 256 labels, another layout rather than a flag.
+- `Overlay` keeps its additions as strings and checks them as UTF-8 on load.
+
+Each would be a blob revision — a header bit the loader reads, so that a byte-key blob is never
+read as a string one — with `_bytes` forms of every query that returns a key, and a Python `key()`
+whose return type depends on the blob. A new revision ships its reader a release before any writer
+(see [Versioning](#versioning)). None of it is built: it waits for a use that needs it.
+
 ## `StringIndex`
 
 Keys are sorted and deduplicated on build, and each key's id is its **rank in sorted order**, so ids
@@ -704,14 +727,20 @@ could take never moves down. Each search leaves that slot for its first label, i
 of them, and the next row sharing one starts there. A small alphabet needs it: the free slots left
 low in the array suit no label, and without floors every row rescanned them — a build over 480 k
 English words took 16.6 s, and 0.5 with them, every row placed where it was before. 74 % of the
-slots are used on jieba's lexicon, 98 % on English words.
+slots are used on jieba's lexicon, 98 % on English words
+([`da-slots-2026-11-15-arz-a1d7cc9.json`](https://github.com/ilgrad/lexindex/blob/main/bench/results/da-slots-2026-11-15-arz-a1d7cc9.json)).
 
 **The walks.** `for_each_common_prefix` decodes a character, reads its label and reads a slot, and
 stops at the first mismatch or leaf. `for_each_occurrence` decodes the text once into labels — on the
 stack up to 256 bytes of text — with a 0 at the end that stops every walk, then walks from each
 position: 78 instructions a position against 113 for the prefix walk restarted at each. The empty
 key has no slot, since it ends at the root; its id lives in the header, and the prefix walks report
-it first. It is never an occurrence.
+it first. It is never an occurrence. `for_each_match` decodes the text the same way and walks only
+from the starts it reaches: it keeps the last key on the walk whose end the boundary admits, and the
+next start is that key's end, or the next character when there is none. A text that keeps almost
+matching a long key walks the key's length from every character, so the worst case is the text's
+length times the longest key's. The array has no failure links, so it is not an Aho-Corasick
+automaton and does not carry that bound.
 
 **The blob, and what a load checks.** A 64-byte header — `[magic "BDA1"][n][empty][slots][table]
 [supp][max_label][payload][12 reserved bytes, zero][check]` — then the slots, the code table and the

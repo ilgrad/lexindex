@@ -1,0 +1,40 @@
+{
+  "table": "da-slots",
+  "environment": {
+    "date": "2026-11-15",
+    "host": "arz",
+    "commit": "a1d7cc9",
+    "cpu": "AMD Ryzen 7 5800HS with Radeon Graphics",
+    "cpus": 16,
+    "kernel": "Linux 7.3.3-200.fc44.x86_64",
+    "python": "3.14.8",
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "lexindex": "5.0.0",
+    "loadavg_start": [
+      22.97,
+      23.12,
+      24.19
+    ],
+    "loadavg_end": [
+      22.5,
+      23.02,
+      24.15
+    ]
+  },
+  "cells": [
+    {
+      "lexicon": "English words, /usr/share/dict/words",
+      "words": 479823,
+      "slots": 1463943,
+      "slots_used": 1434928,
+      "share_used": 0.9802
+    },
+    {
+      "lexicon": "jieba v0.42.1 dict.txt",
+      "words": 349045,
+      "slots": 671185,
+      "slots_used": 498114,
+      "share_used": 0.7421
+    }
+  ]
+}
