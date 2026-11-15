@@ -284,6 +284,8 @@ fn restart_words_place_a_probe_where_the_restart_run_does() {
             assert_eq!(idx.route_microblocks(), bytes, "{what}: routed twice");
             let routed = routed_as_scanned(&idx, &queries, &what);
             assert!(routed > 0, "{what}: the words place no query");
+            let one: Vec<Option<u64>> = queries.iter().map(|q| idx.id(q)).collect();
+            assert_eq!(idx.ids_of(&queries), one, "{what}: a routed batch");
             check(&idx, keys);
             assert_eq!(idx.to_bytes(), blob, "{what}: the words are in the blob");
         }
@@ -293,6 +295,8 @@ fn restart_words_place_a_probe_where_the_restart_run_does() {
         let mut queries = cjk.clone();
         queries.extend(script_probes(&cjk));
         assert!(routed_as_scanned(&idx, &queries, &what) > 0, "{what}");
+        let one: Vec<Option<u64>> = queries.iter().map(|q| idx.id(q)).collect();
+        assert_eq!(idx.ids_of(&queries), one, "{what}: a routed batch");
         check(&idx, &cjk);
     }
     // One microblock a block: nothing to route, and nothing held.
