@@ -148,6 +148,26 @@ def test_the_id_column_is_unsigned_64_bit(blobs):
     assert out.schema["k"] == pl.UInt64
 
 
+@pytest.mark.parametrize(("name", "kind"), [("id", "dict"), ("id_unchecked", "hashed")])
+def test_dtype_uint32_gives_the_same_ids_in_half_the_width(blobs, name, kind):
+    frame = pl.DataFrame({"k": [*KEYS, None]})
+    wide = frame.select(getattr(pl.col("k").lexindex, name)(blobs[kind]))["k"]
+    narrow = frame.select(getattr(pl.col("k").lexindex, name)(blobs[kind], dtype=pl.UInt32))["k"]
+    assert narrow.dtype == pl.UInt32
+    assert narrow.to_list() == wide.to_list()
+
+
+def test_a_uint32_id_column_maps_back_to_its_keys(blobs):
+    ids = pl.DataFrame({"k": KEYS}).select(pl.col("k").lexindex.id(blobs["dict"], dtype=pl.UInt32))
+    assert ids.select(pl.col("k").lexindex.key(blobs["dict"]))["k"].to_list() == KEYS
+
+
+@pytest.mark.parametrize("dtype", [pl.Int64, pl.UInt16, pl.String])
+def test_dtype_takes_only_the_two_unsigned_widths(blobs, dtype):
+    with pytest.raises(ValueError, match=r"dtype must be pl\.UInt64 or pl\.UInt32"):
+        pl.col("k").lexindex.id(blobs["dict"], dtype=dtype)
+
+
 def test_a_rebuilt_blob_at_the_same_path_is_picked_up(blobs, tmp_path):
     path = blobs["dict"]
     assert _ids(path, lambda c, p: c.lexindex.id(p), ["alpha"]) == [0]
