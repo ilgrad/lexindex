@@ -25,6 +25,17 @@ fn counters(on: bool) {
     ack.read_exact(&mut b).unwrap();
 }
 
+/// Runs the one operation a run measures. `perf stat` counts between the two `counters` calls
+/// (`on` false keeps them off); callgrind counts inside this function (`ci.sh`), so it is never
+/// inlined.
+#[inline(never)]
+fn measured<R>(on: bool, op: impl FnOnce() -> R) -> R {
+    counters(on);
+    let r = op();
+    counters(false);
+    r
+}
+
 fn draw(path: &str, n: usize) -> Vec<String> {
     let text = std::fs::read_to_string(path).unwrap();
     // n = 0: the file is a draw already written by `draw`.
@@ -61,9 +72,8 @@ fn main() {
     // `save-<kind>` writes the blob a `load-<kind>` maps; neither counts the draw.
     if let Some(kind) = op.strip_prefix("load-") {
         let p = file(kind);
-        counters(true);
         // SAFETY: the blob is this run's own file, and nothing writes it while it is mapped.
-        let len = unsafe {
+        let len = measured(true, || unsafe {
             match kind {
                 "string" => lexindex::StringIndex::load_mmap(&p).unwrap().len(),
                 "dict32" | "dict256" | "dict1024" => {
@@ -76,8 +86,7 @@ fn main() {
                 "hashed" => lexindex::HashedDictIndex::load_mmap(&p).unwrap().len(),
                 _ => panic!("unknown kind {kind}"),
             }
-        };
-        counters(false);
+        });
         println!("{len}");
         return;
     }
@@ -98,8 +107,7 @@ fn main() {
         lexindex::Overlay::new(lexindex::PerfectHashIndex::build(base).unwrap())
     });
     let blob = file(kind);
-    counters(save.is_none());
-    let bytes = match kind {
+    let bytes = measured(save.is_none(), || match kind {
         "string" => lexindex::StringIndex::build_sorted(&keys)
             .unwrap()
             .to_bytes(),
@@ -147,8 +155,7 @@ fn main() {
             Vec::new()
         }
         _ => panic!("unknown op {op}"),
-    };
-    counters(false);
+    });
     if save.is_some() && !bytes.is_empty() {
         std::fs::write(&blob, &bytes).unwrap();
     }
