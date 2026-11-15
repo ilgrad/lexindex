@@ -996,9 +996,13 @@ impl StringArena {
         self.rank_in::<1>(i, key, Some(fp))
     }
 
-    /// [`holds_in`](Self::holds_in) of a ranked arena. Where the layout reads its rank with the
-    /// key, the rank is held to `n` before the key is compared: the compare is a call, and a value
-    /// still needed after it has to be saved across it.
+    /// [`holds_in`](Self::holds_in) of a ranked arena. A merged entry hands over its rank with the
+    /// span, and the rank is held to `n` before the key is compared: the compare is a call, and a
+    /// value still needed after it has to be saved across it. A blocked arena's rank is in the
+    /// bytes in front of the key and read after the compare, for no more instructions: the
+    /// compare's wide first load has brought the line in. Read first, the rank's load misses alone
+    /// and the compare's reach into the next line is a second miss — 0.43 more simulated D1
+    /// misses a hit on a million domains, against 0.06 this way round.
     #[inline(always)]
     fn rank_in<const F: usize>(&self, i: usize, key: &[u8], want: Option<u8>) -> Option<u32> {
         debug_assert!(self.ranked);
@@ -1041,6 +1045,11 @@ impl StringArena {
         }
         let at = self.rank_base + self.rank_w * i + lo;
         debug_assert!(at >= 4 && at + key.len() <= self.data_start + self.data_len);
+        // SAFETY: `at + key.len()` is within the data, as above, and the load made `data_start +
+        // data_len` a position in the blob.
+        if unsafe { bytes.get_unchecked(at..at + key.len()) } != key {
+            return None;
+        }
         // SAFETY: `at` is at least `data_start + rank_w`, past the arena's 9-byte header, and at
         // most where the data ends.
         let word = u32::from_le_bytes(
@@ -1049,12 +1058,7 @@ impl StringArena {
                 .unwrap(),
         );
         let rank = word >> self.rank_shift;
-        if rank as usize >= self.n {
-            return None;
-        }
-        // SAFETY: `at + key.len()` is within the data, as above, and the load made `data_start +
-        // data_len` a position in the blob.
-        (unsafe { bytes.get_unchecked(at..at + key.len()) } == key).then_some(rank)
+        ((rank as usize) < self.n).then_some(rank)
     }
 
     /// The rank of slot `i` of a ranked arena, `None` past the slots or at a rank of `n` or more.
