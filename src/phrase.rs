@@ -138,12 +138,12 @@ const SYMBOLS: [u8; 5] = [127, 191, 223, 239, 254];
 /// A round scores a span against the tokens it would replace *today*, and almost every span has a
 /// near-substitute: drop it and its bytes are covered by a shorter phrase or a symbol at little
 /// more cost, so the marginal saving is a fraction of the counted gain. Measured over the whole
-/// blob at 1 M keys and block 1024, 3 against the 6 of 5.0: eight text corpora 1.98–2.48 %
+/// blob at 1 M keys and block 1024, 3 against 6: eight text corpora 1.98–2.48 %
 /// smaller (paths 9.277 → 9.093 bytes a key, urls 7.243 → 7.065, domains 4.345 → 4.239), the
 /// word list unchanged, and no `id` or `key_into` more than 0.8 % further in instructions.
 pub(crate) const STRICT: u64 = 3;
-/// [`STRICT`] for the labelled half of a build that tries trie labels, which keeps 5.0's factor.
-/// Labels change which spans are worth a phrase: under [`STRICT`] the labelled blob comes out
+/// [`STRICT`] for the labelled half of a build that tries trie labels, set apart because labels
+/// change which spans are worth a phrase: under [`STRICT`] the labelled blob comes out
 /// larger on paths, English titles and URLs (+1.73, +0.55, +0.42 %), where labels win most, and
 /// smaller on identifiers, domains and package names (−0.59, −0.40, −0.67 %), measured as
 /// [`STRICT`] is. Labelling both vocabularies and keeping the smaller blob cost the labelled build
