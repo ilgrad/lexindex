@@ -14,6 +14,20 @@ All notable changes to this project are documented here. The format follows
   Each now loads the bytes both ways (`ClosedHashIndex`, which has one loader, also with its
   checksums recomputed) and holds `id`, `id_unchecked`, `ids_of` and `key` to `[0, n)`.
 
+- **A fuzz target that builds.** Every other target starts from a blob, so the builders met only
+  proptest's few dozen short keys. `build_differential` takes its keys from the input, builds the
+  double array and one more family over them, and holds each index to the sorted distinct keys,
+  before and after its blob is written and loaded back: ranks for the ordered indexes, every
+  prefix the double array's walks report, one dense id a key for the hash indexes, and the same
+  bytes from sorted input. It runs daily with the others and on every pull request.
+
+### Fixed
+
+- **A merged-arena build asked for the thread count once a trie level.** The answer reads the
+  process's cgroup files, 39 system calls counted on Fedora 44, so a `PerfectHashIndex` build made
+  about 39 for each byte of its longest key. It is asked only for a level wide enough to split now;
+  the blob is the same.
+
 ## [5.0.0] — 2026-11-06
 
 ### Deprecated

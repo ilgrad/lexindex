@@ -98,6 +98,8 @@ pub use hash::hash_pair_bytes;
 #[doc(hidden)]
 pub use mphf::Mphf;
 mod dict_index;
+#[cfg(all(feature = "fuzzing", feature = "mph"))]
+mod differential;
 mod double_array;
 mod estimate;
 mod extsort;
@@ -264,6 +266,21 @@ pub mod fuzzing {
     /// occurrence walk agreeing with the prefix walk from every character.
     pub fn load_double_array(bytes: &[u8]) -> bool {
         crate::DoubleArrayIndex::fuzz_load_and_query(bytes)
+    }
+
+    /// Build indexes over the keys `data` spells and hold each to one oracle, the distinct keys in
+    /// byte order; then write each out, load it back and hold it again. Returns the distinct keys.
+    ///
+    /// The other targets start from a blob, so nothing but proptest's key sets of a few dozen
+    /// short keys ever reached a builder. Here the keys are the input -- UTF-8, lossily, one a
+    /// line, after a byte that picks the family built beside the double array, the dictionary's
+    /// block and a fingerprint width -- and a placement or a numbering that answers one key wrong
+    /// fails as a wrong id. Every ordered index answers ranks, the double array's walks report
+    /// the keys the query starts with, and sorted input builds the same bytes; the hash indexes
+    /// answer each key's own id and number the keys densely, the keyless ones counting two keys
+    /// equal in both hashes as one, as documented.
+    pub fn build_differential(data: &[u8]) -> usize {
+        crate::differential::build_and_compare(data)
     }
 
     /// [`parse_compact_frame`] for a `PerfectHashIndex` blob, whose framing also has to validate an

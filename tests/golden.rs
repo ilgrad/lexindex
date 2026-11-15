@@ -760,6 +760,29 @@ fn the_fuzz_shims_accept_a_real_blob() {
     assert!(!lexindex::fuzzing::parse_mphf(&perfect));
 }
 
+/// The build target reads the same seeds as keys, one a line, after a byte of options and up to
+/// 4 KiB: every file spells some key set, and `golden-keys.txt` is a real one, the lines of its
+/// first 4 KiB, here under each of the four families the top two bits of that byte pick. A seed
+/// the oracle disagrees with fails here before a fuzzer reports it.
+#[cfg(all(feature = "fuzzing", feature = "mph"))]
+#[test]
+fn the_build_target_holds_every_seed_to_its_oracle() {
+    let dir = data("");
+    let mut seeds = 0;
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+        assert!(lexindex::fuzzing::build_differential(&bytes) > 0);
+        seeds += 1;
+    }
+    assert!(seeds > 60, "{seeds} seeds in {}", dir.display());
+    let mut golden = std::fs::read(data("golden-keys.txt")).unwrap();
+    let lines = golden[1..4096].iter().filter(|&&b| b == b'\n').count() + 1;
+    for family in [0x00, 0x40, 0x80, 0xc0] {
+        golden[0] = family;
+        assert_eq!(lexindex::fuzzing::build_differential(&golden), lines);
+    }
+}
+
 /// The overlay format `0.12.0` published, and the one `1.0` writes. Their base is a `StringIndex`,
 /// whose ids are a key's rank in sorted order, so unlike the MPH blobs these can be asserted exactly
 /// rather than by invariant.
