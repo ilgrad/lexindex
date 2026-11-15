@@ -1,0 +1,12 @@
+date: 2026-11-15
+host: arz, Linux 7.3.3-200.fc44.x86_64
+commit: 18f4103
+binary: lexindex 5.0.0 — price, build and inspect string↔id indexes
+keys: paths-full.txt, 7343721 lines, 925494809 bytes
+
+kind       held KiB  streamed KiB  blob bytes  identical
+string      1406772        299692    73110299  yes
+dict        1633164        304476    48047996  yes
+compact     1355944        166952     9100366  yes
+closed      1357576        166260     1756641  yes
+perfect     3327812       1024772   848506467  no
