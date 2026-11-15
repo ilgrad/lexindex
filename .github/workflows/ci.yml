@@ -374,7 +374,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master
         with:
           toolchain: stable
-          targets: i686-unknown-linux-gnu, wasm32-unknown-unknown
+          targets: i686-unknown-linux-gnu, wasm32-unknown-unknown, wasm32-wasip1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: check (fst-only, i686)
         run: cargo check --no-default-features --target i686-unknown-linux-gnu
@@ -386,6 +386,16 @@ jobs:
       # half anyway -- it is the one that was 64-bit-only.
       - name: check (mph, wasm32)
         run: cargo check --no-default-features --features mph --target wasm32-unknown-unknown
+      # A check is not a run. These tests run on wasm32 under Node's WASI, which every hosted
+      # runner has: they build on one thread (wasm32-wasip1 spawns none) and read their blobs from
+      # `tests/data`, which the runner script opens to the guest.
+      - name: test (fst-only, wasm32-wasip1 under Node)
+        env:
+          CARGO_TARGET_WASM32_WASIP1_RUNNER: node ${{ github.workspace }}/.github/scripts/wasi-run.mjs
+        run: |
+          cargo test --no-default-features --target wasm32-wasip1 --lib -- blob:: subsequence::
+          cargo test --no-default-features --target wasm32-wasip1 --test golden -- \
+            the_double_array_blob_is_byte_identical_to_a_fresh_build_and_answers_every_key
 
   # Catches an *API* break that the version number does not admit to. It cannot catch the kind of
   # break 1.0 actually is -- refusing every pre-1.0 blob is a change in what the bytes mean, and the
