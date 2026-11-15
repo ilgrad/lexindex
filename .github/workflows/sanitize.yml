@@ -78,6 +78,15 @@ jobs:
         run: |
           cargo +nightly miri test --no-default-features --lib \
             double_array::tests::agrees_with_string_index
+      # `DictIndex::route_microblocks` fills a `OnceLock` through `&self` while other threads look
+      # keys up through the same index, some before the words are in and some after: the
+      # interpreter's scheduler interleaves them and its race detector checks every access.
+      - name: cargo miri test (a dictionary routed while it is read)
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation
+        run: |
+          cargo +nightly miri test --no-default-features --test thread_safety -- \
+            a_dictionary_routed_while_it_is_read_answers_every_lookup
       # The C ABI's `unsafe` blocks read and write what a C caller's pointers name. Under Miri the
       # test calls through the module's own types (`lexindex::capi_miri`): the copies of the
       # header's enums it uses everywhere else are, to Miri, a call with the wrong types.
