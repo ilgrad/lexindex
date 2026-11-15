@@ -21,6 +21,9 @@ All notable changes to this project are documented here. The format follows
   prefix the double array's walks report, one dense id a key for the hash indexes, and the same
   bytes from sorted input. It runs daily with the others and on every pull request.
 
+- **Wheels for Windows on Arm (`win_arm64`).** Built on an Arm runner and installed and run there
+  before upload, like every other abi3 wheel; until now `pip` on that platform built from the sdist.
+
 ### Fixed
 
 - **A merged-arena build asked for the thread count once a trie level.** The answer reads the
