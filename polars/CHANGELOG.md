@@ -3,6 +3,12 @@
 `lexindex-polars` is versioned separately from `lexindex`: it tracks polars' plugin ABI, which
 moves on polars' cadence and not on the library's.
 
+## [Unreleased]
+
+### Added
+
+- **Wheels for Windows on Arm (`win_arm64`).** polars ships them, and the plugin had none.
+
 ## [0.2.0] — 2026-11-06
 
 ### Added

@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Wheels for Windows on Arm (`win_arm64`).** Built on an Arm runner and installed and run there
+  before upload, like every other abi3 wheel; until now `pip` on that platform built from the sdist.
+
 ## [5.0.0] — 2026-11-06
 
 ### Deprecated
