@@ -262,6 +262,7 @@ got the 2 MiB pages:
 sudo mount -t tmpfs -o huge=within_size tmpfs /srv/lexindex
 ```
 
+<!-- not run: it writes to the tmpfs mount above, which needs root -->
 ```python
 import mmap
 
