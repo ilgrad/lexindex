@@ -669,8 +669,13 @@ impl DictIndex {
     /// # Ok::<(), lexindex::IndexError>(())
     /// ```
     pub fn iter_after(&self, after: &str) -> impl Iterator<Item = (String, u64)> + '_ {
+        self.iter_from(self.rank_after(after))
+    }
+
+    /// The rank [`iter_after`](Self::iter_after) starts at: the first key above `after`.
+    pub(crate) fn rank_after(&self, after: &str) -> u64 {
         let (rank, found) = self.locate_query(after);
-        self.iter_from(rank + u64::from(found))
+        rank + u64::from(found)
     }
 
     /// [`iter`](Self::iter) from rank `start` on.

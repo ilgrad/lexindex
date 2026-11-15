@@ -35,6 +35,16 @@ All notable changes to this project are documented here. The format follows
   BPE vocabulary to its ranks and encodes with it. The indexes that store keys still take `str`
   only; the design notes say what each would need. The C ABI, the Polars plugin and the command
   line do not offer byte keys.
+- **Four Python methods the Rust side already had.** `ClosedHashIndex.build_to_file(items, path)`
+  builds a closed vocabulary that does not fit in memory, as `CompactHashIndex.build_to_file` does,
+  and takes `bytes` keys as the constructor does. `DictIndex.from_sorted(items, block=256)` builds
+  from keys already in byte order, the constructor's index byte for byte, and raises `ValueError`
+  on a key below its predecessor. `StringIndex.iter_after(after)` and
+  `DictIndex.iter_after(after)` are `iter()` resumed after a cursor, lazily. `ClosedHashIndex` still has no `[]`: the dict spelling raises `KeyError` for a
+  key the index does not hold, and this one cannot tell such a key from a member. A new table in
+  the usage guide says what the C ABI, the command line and the Polars plugin offer for each
+  index, and writes "not offered" where they do not. The guide had the plugin refusing `DoubleArrayIndex`, which it serves since
+  lexindex-polars 0.2.0.
 
 ### Fixed
 

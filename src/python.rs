@@ -670,15 +670,14 @@ impl PyStringIndex {
     /// Iterate every `(key, id)` in lexicographic (= id) order, **lazily** — a chunk of the
     /// transducer stream at a time, so no giant list is materialised the way `prefix("")` would.
     fn __iter__(slf: Bound<'_, Self>) -> StringIndexIterator {
-        let remaining = slf.borrow().inner.len() as u64;
-        StringIndexIterator {
-            parent: slf.unbind(),
-            state: std::sync::Mutex::new(IterState {
-                buf: Vec::new().into_iter(),
-                resume: None,
-                remaining,
-            }),
-        }
+        StringIndexIterator::over(slf, None)
+    }
+
+    /// `iter(index)` resumed **after** `after`, which is excluded whether or not it is a key --
+    /// the cursor form: hand back the last key a scan processed and get the rest, lazily. The
+    /// seek costs one walk of `after`; the stream then runs as `__iter__` does, a chunk at a time.
+    fn iter_after(slf: Bound<'_, Self>, after: String) -> StringIndexIterator {
+        StringIndexIterator::over(slf, Some(after))
     }
 
     /// Serialise to a `bytes` blob.
@@ -879,6 +878,21 @@ impl IterState {
             self.resume = Some(last.clone());
         }
         self.buf = chunk.into_iter();
+    }
+}
+
+impl StringIndexIterator {
+    /// The keys of `index` in order, those after `after` if it is given.
+    fn over(index: Bound<'_, PyStringIndex>, after: Option<String>) -> Self {
+        let remaining = index.get().inner.len() as u64;
+        Self {
+            parent: index.unbind(),
+            state: std::sync::Mutex::new(IterState {
+                buf: Vec::new().into_iter(),
+                resume: after,
+                remaining,
+            }),
+        }
     }
 }
 
@@ -1767,6 +1781,35 @@ impl PyClosedHashIndex {
         })
     }
 
+    /// The constructor for a corpus that does not fit in memory, written straight to `path`: the
+    /// keys, in any order, are hashed as they come and their 16-byte pairs sorted in runs that
+    /// spill beside the output, and the perfect hash is built from the merged runs a chunk at a
+    /// time, so neither the corpus nor its hashes are ever held whole. The file is byte for byte
+    /// what the constructor and `save` write. Returns the number of distinct keys written; an
+    /// iterable that raises aborts the build with `path` untouched.
+    #[staticmethod]
+    fn build_to_file(items: &Bound<'_, PyAny>, path: PathBuf) -> PyResult<usize> {
+        let err = Rc::new(RefCell::new(None));
+        let seen = Rc::clone(&err);
+        let written = ClosedHashIndex::build_to_file_checked(
+            stream_items::<ByteKey>(items.try_iter()?, Rc::clone(&err)),
+            &path,
+            move || {
+                if seen.borrow().is_some() {
+                    Err(crate::IndexError::Build(
+                        "closed-hash: the input iterable raised before it ended",
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        if let Some(e) = err.borrow_mut().take() {
+            return Err(e);
+        }
+        written.map_err(to_py)
+    }
+
     fn __len__(&self) -> usize {
         self.inner.len()
     }
@@ -1995,6 +2038,29 @@ impl PyDictIndex {
         let keys = collect_strs(items)?;
         let inner = py
             .detach(|| DictIndex::build_with(&keys, layout))
+            .map_err(to_py)?;
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
+    }
+
+    /// Build from an iterable of strings **already in ascending byte order**: a sorted file, a
+    /// database cursor, the output of an external sort. Adjacent duplicates are dropped as the
+    /// constructor drops them after sorting, so for the same keys the index is the constructor's,
+    /// byte for byte; a key below its predecessor raises `ValueError` rather than building an
+    /// index that answers wrongly. The check is what this buys: the constructor finds keys
+    /// already in order before it sorts, and both hold the keys while the symbol table is
+    /// trained. `block` is keys a block, `1..=1024`, as the constructor takes it; the named
+    /// profiles, `micro` and `labels` are the constructor's alone.
+    #[staticmethod]
+    #[pyo3(
+        signature = (items, block = DictProfile::Balanced.layout().block),
+        text_signature = "(items, block=256)"
+    )]
+    fn from_sorted(py: Python<'_>, items: &Bound<'_, PyAny>, block: usize) -> PyResult<Self> {
+        let keys = collect_strs(items)?;
+        let inner = py
+            .detach(|| DictIndex::build_sorted_with_block(&keys, block))
             .map_err(to_py)?;
         Ok(Self {
             inner: Arc::new(inner),
@@ -2315,13 +2381,15 @@ impl PyDictIndex {
 
     /// Iterate every `(key, id)` in key (= id) order, lazily, a chunk of decodes at a time.
     fn __iter__(slf: Bound<'_, Self>) -> DictIndexIterator {
-        DictIndexIterator {
-            parent: slf.unbind(),
-            state: std::sync::Mutex::new(DictIterState {
-                buf: Vec::new().into_iter(),
-                next: 0,
-            }),
-        }
+        DictIndexIterator::from_rank(slf, 0)
+    }
+
+    /// ``iter(index)`` resumed **after** ``after``, which is excluded whether or not it is a key
+    /// -- the cursor form: hand back the last key a scan processed and get the rest, lazily. The
+    /// seek is one order lookup; the walk then runs as ``iter`` does, a chunk of decodes at a time.
+    fn iter_after(slf: Bound<'_, Self>, after: &str) -> DictIndexIterator {
+        let start = slf.get().inner.rank_after(after);
+        DictIndexIterator::from_rank(slf, start)
     }
 
     /// Serialise to a `bytes` blob.
@@ -2418,6 +2486,19 @@ pub struct DictIndexIterator {
 struct DictIterState {
     buf: std::vec::IntoIter<(String, u64)>,
     next: u64,
+}
+
+impl DictIndexIterator {
+    /// The keys of `index` in order, from rank `start` on.
+    fn from_rank(index: Bound<'_, PyDictIndex>, start: u64) -> Self {
+        Self {
+            parent: index.unbind(),
+            state: std::sync::Mutex::new(DictIterState {
+                buf: Vec::new().into_iter(),
+                next: start,
+            }),
+        }
+    }
 }
 
 #[pymethods]

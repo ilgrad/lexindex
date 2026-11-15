@@ -252,6 +252,34 @@ def test_compact_hash_build_to_file_aborts_when_the_iterable_raises(tmp_path):
     assert [e.name for e in tmp_path.iterdir()] == ["dict.bch"]
 
 
+def test_closed_hash_build_to_file_writes_what_the_constructor_would(tmp_path):
+    keys = [f"tok-{i % 700}" for i in range(1000)] + [b"\xff", "\u4e2d".encode()[:2]]
+    p = tmp_path / "vocab.bcl"
+    assert lexindex.ClosedHashIndex.build_to_file((k for k in keys), p) == 702
+    assert p.read_bytes() == lexindex.ClosedHashIndex(keys).to_bytes()
+    loaded = lexindex.ClosedHashIndex.load(p)
+    assert sorted(loaded.ids_of(list(dict.fromkeys(keys)))) == list(range(702))
+    assert [e.name for e in tmp_path.iterdir()] == ["vocab.bcl"]  # no scratch left beside it
+
+
+def test_closed_hash_build_to_file_aborts_when_the_iterable_raises(tmp_path):
+    p = tmp_path / "vocab.bcl"
+    p.write_bytes(b"previous")
+
+    def raising():
+        yield "alpha"
+        yield b"beta"
+        raise RuntimeError("source failed")
+
+    with pytest.raises(RuntimeError, match="source failed"):
+        lexindex.ClosedHashIndex.build_to_file(raising(), p)
+    assert p.read_bytes() == b"previous"
+    with pytest.raises(TypeError):
+        lexindex.ClosedHashIndex.build_to_file([1, 2], p)
+    assert p.read_bytes() == b"previous"
+    assert [e.name for e in tmp_path.iterdir()] == ["vocab.bcl"]
+
+
 def test_compact_hash_empty_and_corrupt():
     ch = lexindex.CompactHashIndex([])
     assert ch.is_empty() and ch.id("x") is None and "x" not in ch
@@ -618,6 +646,49 @@ def test_dict_index_build_to_file_takes_the_constructors_layout(tmp_path):
     assert [e.name for e in tmp_path.iterdir()] == ["paths.bdx"]
 
 
+def test_dict_index_iter_after_agrees_with_the_string_index_over_the_same_keys():
+    # StringIndex.iter_after is the transducer's own range seek, a separate implementation over the
+    # same ranks; small blocks and 2 500 keys put cursors on block edges and across the iterator's
+    # refill seam.
+    keys = sorted(f"item-{i:05}" for i in range(0, 5000, 2))
+    words = lexindex.DictIndex(keys, block=64)
+    fst = lexindex.StringIndex(keys)
+    for after in [
+        "",
+        "a",
+        keys[0],
+        keys[63],
+        keys[64],
+        "item-01023",
+        keys[1023],
+        keys[1024],
+        keys[-1],
+        "zzz",
+    ]:
+        expected = [(k, i) for i, k in enumerate(keys) if k > after]
+        assert list(words.iter_after(after)) == expected == list(fst.iter_after(after))
+    assert list(itertools.islice(words.iter_after(keys[10]), 2)) == [(keys[11], 11), (keys[12], 12)]
+    assert list(lexindex.DictIndex([]).iter_after("x")) == []
+    with pytest.raises(TypeError):
+        words.iter_after(7)
+
+
+def test_dict_index_from_sorted_is_the_constructors_index_and_checks_the_order():
+    words = sorted({f"w{i * 7919 % 3000:04}" for i in range(3000)})
+    for block in (256, 64, 1):
+        built = lexindex.DictIndex.from_sorted(iter(words), block=block)
+        assert built.to_bytes() == lexindex.DictIndex(words, block=block).to_bytes()
+    assert len(lexindex.DictIndex.from_sorted(["a", "a", "b"])) == 2
+    with pytest.raises(ValueError, match="predecessor"):
+        lexindex.DictIndex.from_sorted(["b", "a"])
+    with pytest.raises(ValueError):
+        lexindex.DictIndex.from_sorted(words, block=0)
+    with pytest.raises(TypeError):
+        lexindex.DictIndex.from_sorted(["a", 7])
+    with pytest.raises(TypeError):
+        lexindex.DictIndex.from_sorted(words, block="compact")
+
+
 def test_dict_index_build_to_file_aborts_when_the_iterable_raises(tmp_path):
     p = tmp_path / "words.bdx"
     p.write_bytes(b"previous")
@@ -850,6 +921,19 @@ def test_string_index_iter_crosses_the_refill_boundary():
     for n in (1023, 1024, 1025, 2048, 2049):
         assert len(lexindex.StringIndex(keys[:n]).__iter__().__next__()) == 2
         assert len(list(lexindex.StringIndex(keys[:n]))) == n
+
+
+def test_string_index_iter_after_is_the_keys_above_the_cursor():
+    # 2 500 keys cross the iterator's refill seam twice, so a cursor that repeats or drops a key
+    # at a chunk boundary shows.
+    keys = sorted(f"item-{i:05}" for i in range(0, 5000, 2))
+    si = lexindex.StringIndex(keys)
+    for after in ["", "a", keys[0], keys[1], "item-01023", keys[1023], keys[1024], keys[-1], "zzz"]:
+        assert list(si.iter_after(after)) == [(k, i) for i, k in enumerate(keys) if k > after]
+    assert list(itertools.islice(si.iter_after(keys[10]), 2)) == [(keys[11], 11), (keys[12], 12)]
+    assert list(lexindex.StringIndex([]).iter_after("x")) == []
+    with pytest.raises(TypeError):
+        si.iter_after(7)
 
 
 def test_string_index_from_sorted(tmp_path):

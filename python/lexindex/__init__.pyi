@@ -155,6 +155,10 @@ class StringIndex:
     ) -> list[tuple[str, int]]: ...
     def subsequence(self, query: str, limit: int | None = None) -> list[tuple[str, int]]: ...
     def __iter__(self) -> Iterator[tuple[str, int]]: ...
+    def iter_after(self, after: str) -> Iterator[tuple[str, int]]:
+        """``iter(index)`` resumed after ``after``, which is excluded whether or not it is a key:
+        hand back the last key a scan processed and get the rest, lazily."""
+
     def to_bytes(self) -> bytes: ...
     def serialized_len(self) -> int: ...
     @staticmethod
@@ -453,6 +457,16 @@ class ClosedHashIndex:
     """
 
     def __new__(cls, items: Iterable[str | bytes]) -> ClosedHashIndex: ...
+    @staticmethod
+    def build_to_file(items: Iterable[str | bytes], path: str | os.PathLike[str]) -> int:
+        """The constructor for a corpus that does not fit in memory, written straight to ``path``.
+
+        The keys, in any order, are hashed as they come and their 16-byte pairs sorted in runs
+        that spill beside the output; the perfect hash is built from the merged runs a chunk at a
+        time, so neither the corpus nor its hashes are ever held whole. Byte for byte what the
+        constructor and ``save`` write. Returns the number of distinct keys written; an iterable
+        that raises aborts the build with ``path`` untouched.
+        """
     def __len__(self) -> int: ...
     def __repr__(self) -> str: ...
     def is_empty(self) -> bool: ...
@@ -534,6 +548,13 @@ class DictIndex:
         1.1--1.6 %, domains 0.6 % -- otherwise the bytes are the plain build's. A member lookup
         then reads 1.5 labels on average, +24 % instructions on those paths and +6--10 %
         elsewhere, counted and not yet timed, which is why it is off by default."""
+
+    @staticmethod
+    def from_sorted(items: Iterable[str], block: int = 256) -> DictIndex:
+        """Build from keys already in ascending byte order; a key below its predecessor raises
+        ``ValueError``. Adjacent duplicates are dropped, and the index is the constructor's, byte
+        for byte. ``block`` is keys a block, ``1..=1024``; the named profiles, ``micro`` and
+        ``labels`` are the constructor's alone."""
 
     @staticmethod
     def build_to_file(
@@ -651,6 +672,10 @@ class DictIndex:
     """The ``ids_of_bytes`` item standing for an absent key."""
 
     def __iter__(self) -> Iterator[tuple[str, int]]: ...
+    def iter_after(self, after: str) -> Iterator[tuple[str, int]]:
+        """``iter(index)`` resumed after ``after``, which is excluded whether or not it is a key:
+        hand back the last key a scan processed and get the rest, lazily."""
+
     def to_bytes(self) -> bytes: ...
     def serialized_len(self) -> int: ...
     @staticmethod
