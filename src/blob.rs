@@ -325,6 +325,25 @@ pub(crate) const REFUSED_BCL2: &str = "closed-hash: blob written by lexindex 4.x
      this version no longer computes; it stores no keys, so `lexindex dump` cannot convert it - \
      rebuild the index from the corpus it was built from, and expect new ids";
 
+/// `blob` with a `u32` written at every byte position in turn, each of the values a length or an
+/// offset field sits next to -- 0, n - 1, n, n + 1, `u32::MAX`, the blob's length -- and each copy
+/// handed to `load`; how many copies were. Every field of the format is among the positions.
+#[cfg(feature = "fuzzing")]
+pub(crate) fn fuzz_overwrites(blob: &[u8], n: usize, load: impl Fn(&[u8]) -> bool) -> usize {
+    let n = u32::try_from(n).expect("a small key set");
+    let len = u32::try_from(blob.len()).expect("a small blob");
+    let mut copies = 0;
+    for at in 0..blob.len().saturating_sub(3) {
+        for v in [0, n.saturating_sub(1), n, n + 1, u32::MAX, len] {
+            let mut copy = blob.to_vec();
+            copy[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            load(&copy);
+            copies += 1;
+        }
+    }
+    copies
+}
+
 /// What the hash indexes' fuzz shims ask a loaded blob: the empty key, a NUL, a character past the
 /// Basic Multilingual Plane, a long key, and the numbers below 1 024 spelled out, so that the
 /// lookups land on most slots of a table of a thousand, the remapped ones among them.

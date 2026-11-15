@@ -227,6 +227,17 @@ pub mod fuzzing {
     pub fn load_perfect(bytes: &[u8]) -> bool {
         crate::PerfectHashIndex::fuzz_load_and_query(bytes)
     }
+    /// The three hash indexes with each remap entry at a boundary value in turn, and with a `u32`
+    /// boundary value written at every byte of a small blob: every copy loaded both ways and
+    /// queried as [`load_perfect`] queries. How many copies of each kind ran, perfect, compact,
+    /// closed.
+    pub fn hash_boundaries(remapped: &[String], small: &[String]) -> [(usize, usize); 3] {
+        [
+            crate::PerfectHashIndex::fuzz_boundaries(remapped, small),
+            crate::CompactHashIndex::fuzz_boundaries(remapped, small),
+            crate::ClosedHashIndex::fuzz_boundaries(remapped, small),
+        ]
+    }
 
     /// Load a `DictIndex` blob both ways and query what loaded; `true` if the checked way did.
     /// `from_bytes` walks the four per-block arrays and the mapping's loader takes them as they

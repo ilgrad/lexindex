@@ -848,6 +848,32 @@ impl PerfectHashIndex {
         checked.is_some()
     }
 
+    /// Every remap entry of a build over `remapped` at each boundary value in turn
+    /// ([`Mphf::with_remap_boundaries`]), written out, and every byte position of a build over
+    /// `small` overwritten with each ([`crate::blob::fuzz_overwrites`]): each copy loaded and
+    /// queried by [`fuzz_load_and_query`](Self::fuzz_load_and_query). How many of each ran.
+    #[cfg(feature = "fuzzing")]
+    pub(crate) fn fuzz_boundaries(remapped: &[String], small: &[String]) -> (usize, usize) {
+        let mut idx = Self::build(remapped).expect("a build");
+        let variants = idx
+            .mph
+            .as_ref()
+            .map_or_else(Vec::new, Mphf::with_remap_boundaries);
+        let remaps = variants.len();
+        for mph in variants {
+            let kept = idx.mph.replace(mph);
+            Self::fuzz_load_and_query(&idx.to_bytes().expect("a blob"));
+            idx.mph = kept;
+        }
+        let blob = Self::build(small)
+            .expect("a build")
+            .to_bytes()
+            .expect("a blob");
+        let overwrites =
+            crate::blob::fuzz_overwrites(&blob, small.len(), Self::fuzz_load_and_query);
+        (remaps, overwrites)
+    }
+
     fn parse_frame(blob: &SharedBytes, verify: bool) -> Result<Frame, IndexError> {
         let bytes = blob.as_ref();
         if bytes.len() < 4 {

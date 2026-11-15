@@ -724,6 +724,32 @@ pub struct Mphf {
     table: V2,
 }
 
+#[cfg(feature = "fuzzing")]
+impl Mphf {
+    /// This function with one remap entry set to a boundary value -- 0, n - 1, n, n + 1,
+    /// `u32::MAX` -- and the entries re-sorted around it, for every entry and value: what a crafted
+    /// remap can say while its encoding stays well formed. A random mutation of the encoded bits
+    /// almost never lands on one of these.
+    pub(crate) fn with_remap_boundaries(&self) -> Vec<Mphf> {
+        let t = &self.table;
+        let values: Vec<u64> = (0..t.remap.len).map(|j| t.remap.get(j)).collect();
+        let mut out = Vec::new();
+        for j in 0..values.len() {
+            for v in [0, t.n.saturating_sub(1), t.n, t.n + 1, u64::from(u32::MAX)] {
+                let mut vs = values.clone();
+                vs[j] = v;
+                vs.sort_unstable();
+                if let Ok(remap) = Remap::encode(&vs, t.n.max(v + 1)) {
+                    let mut f = self.clone();
+                    f.table.remap = remap;
+                    out.push(f);
+                }
+            }
+        }
+        out
+    }
+}
+
 /// One bumping level: a seed per bucket over the keys it was handed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Level {
