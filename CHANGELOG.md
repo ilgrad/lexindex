@@ -35,6 +35,7 @@ All notable changes to this project are documented here. The format follows
   BPE vocabulary to its ranks and encodes with it. The indexes that store keys still take `str`
   only; the design notes say what each would need. The C ABI, the Polars plugin and the command
   line do not offer byte keys.
+
 - **Four Python methods the Rust side already had.** `ClosedHashIndex.build_to_file(items, path)`
   builds a closed vocabulary that does not fit in memory, as `CompactHashIndex.build_to_file` does,
   and takes `bytes` keys as the constructor does. `DictIndex.from_sorted(items, block=256)` builds
@@ -45,6 +46,19 @@ All notable changes to this project are documented here. The format follows
   the usage guide says what the C ABI, the command line and the Polars plugin offer for each
   index, and writes "not offered" where they do not. The guide had the plugin refusing `DoubleArrayIndex`, which it serves since
   lexindex-polars 0.2.0.
+
+- **`matches()`: the keys of a lexicon found in a text, leftmost-longest and without overlaps,**
+  on `StringIndex` and `DoubleArrayIndex`. At each start the longest key wins, the scan goes on
+  after its end, and a start where no key begins moves one character on. Python's
+  `matches(text, *, word_boundary=False)` returns `(start, end, id)` in characters, as
+  `occurrences` does; Rust's `for_each_match(text, boundary, f)` reports byte offsets, and the
+  boundary is the new `#[non_exhaustive]` enum `MatchBoundary`. Under `MatchBoundary::Word`
+  (`word_boundary=True`) a match must begin and end beside a non-word character — a word character
+  is alphanumeric in Unicode, or `_` — or at an edge of the text. No case is folded. It is a walk
+  from each start, not an Aho-Corasick automaton: the worst case is the text's length times the
+  longest key's. A property holds both indexes to a naive scan under both boundaries, and the
+  double array's fuzz target asks it. `DictIndex`, the C ABI, the Polars plugin and the command
+  line do not offer it.
 
 ### Fixed
 

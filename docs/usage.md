@@ -125,6 +125,8 @@ idx.common_prefix("applesauce")  # [("apple", 0)]  — the keys that are prefixe
 idx.longest_prefix("applesauce") # ("apple", 0)    — what a longest-match tokeniser takes
 idx.occurrences("cherry-apple")  # [(0, 6, 3), (7, 12, 0)]  — every key in a text, as (start, end,
                                  # id) in characters: common_prefix at every position, in one call
+idx.matches("cherry-apple")      # [(0, 6, 3), (7, 12, 0)]  — leftmost-longest, no overlaps;
+idx.matches("cherry-apple", word_boundary=True)  # whole words only: see DoubleArrayIndex below
 idx.range("apricot", "cherry")   # [("apricot", 1), ("banana", 2)]  — [lo, hi)
 idx.successor("ba")      # ("banana", 2)   — smallest key ≥ query
 idx.predecessor("ba")    # ("apricot", 1)  — largest key ≤ query
@@ -537,6 +539,7 @@ from lexindex import DoubleArrayIndex, StringIndex
 words = ["北京", "北京大学", "大学", "大学生"]
 lexicon = DoubleArrayIndex(words)
 lexicon.occurrences("北京大学生")  # every (start, end, id) in characters: starts ascending, shortest first
+lexicon.matches("北京大学生")      # [(0, 4, 1)]: the longest key at each start, then on past it
 lexicon.common_prefix("大学生活")  # the keys the text starts with, shortest first: [("大学", 2), ...]
 lexicon.longest_prefix("大学生活")  # ("大学生", 3), or None
 lexicon.id("大学")                 # the key's rank; "大学" in lexicon, lexicon["大学"] and .get(...) too
@@ -550,6 +553,21 @@ lexicon = DoubleArrayIndex.load_mmap("lexicon.bda")   # the slots and the code t
 `occurrences` is what a segmenter asks: jieba builds its DAG from every word starting at each
 position of a sentence, and one call a sentence returns all of them. The empty key, if it was
 built in, is a prefix of every query — `common_prefix` reports it first — but never an occurrence.
+
+`matches` is what a tagger asks: the keys of a gazetteer found in a text, without overlaps. At each
+start the longest key wins, the scan goes on after its end, and a start where no key begins moves
+one character on; the empty key is never a match. With `word_boundary=True` a match must also begin
+and end beside a non-word character or at an edge of the text, and the longest key that does both
+wins: "new york" is found in "new york city" and not in "new yorker". A word character is one
+Rust's `char::is_alphanumeric` admits — the Unicode properties Alphabetic and Numeric — or `_`;
+Python's `str.isalnum` differs on a few combining marks. No case is folded: build over
+`k.casefold()` and match `text.casefold()`, and where folding changes a text's length (`"ß"` →
+`"ss"`) the offsets are the folded text's. Both indexes walk from each start rather than run an
+Aho-Corasick automaton, so the worst case is the text's length times the longest key's, reached by
+a text that keeps almost matching a long key; `StringIndex` and `DoubleArrayIndex` answer it
+alike, the double array a load a character. In Rust it is `for_each_match(text,
+MatchBoundary::Word, f)`, in byte offsets. Not offered: `DictIndex` (it has `longest_prefix`), the
+C ABI, the Polars plugin and the command line.
 
 It answers these queries and `id`, and nothing else: no `key(id)`, no `prefix`, no iteration — keep
 the key list, or build a `StringIndex` or `DictIndex` over the same keys, whose ids are the same.
@@ -802,7 +820,7 @@ outnumber the true ones on a 2 M-token slice, and the example uses 16.
 ```rust
 use lexindex::{
     ClosedHashIndex, CompactHashIndex, DictIndex, DoubleArrayIndex, HashedDictIndex,
-    PerfectHashIndex, StringIndex,
+    MatchBoundary, PerfectHashIndex, StringIndex,
 };
 
 fn main() -> Result<(), lexindex::IndexError> {
@@ -852,6 +870,9 @@ fn main() -> Result<(), lexindex::IndexError> {
     let mut words = Vec::new(); // every key in the text: (start, end) in bytes, and the key's rank
     lexicon.for_each_occurrence("北京大学生", |start, end, id| words.push((start, end, id)));
     assert_eq!(words, [(0, 6, 0), (0, 12, 1), (6, 12, 2), (6, 15, 3)]);
+    words.clear(); // the longest key at each start, then on past it: no overlaps
+    lexicon.for_each_match("北京大学生", MatchBoundary::Any, |start, end, id| words.push((start, end, id)));
+    assert_eq!(words, [(0, 12, 1)]);
     Ok(())
 }
 ```

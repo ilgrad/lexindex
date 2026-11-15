@@ -140,6 +140,19 @@ class StringIndex:
         Offsets count characters. The empty key, if the index holds it, is not reported.
         """
 
+    def matches(self, text: str, *, word_boundary: bool = False) -> list[tuple[int, int, int]]:
+        """The keys found in ``text`` by a leftmost-longest scan, as ``(start, end, id)``.
+
+        At each start the longest key wins, the scan goes on after its end, and a start where no
+        key begins moves one character on. The matches do not overlap and come in text order;
+        offsets count characters; the empty key is never one. With ``word_boundary=True`` a match
+        must also begin and end beside a character that is not a word character (alphanumeric, or
+        ``_``) or at an edge of the text, and the longest key that does both wins. No case is
+        folded: ``casefold()`` the keys and the text alike to ignore case. The worst case is the
+        text's length times the longest key's: a walk from each start, not an Aho-Corasick
+        automaton.
+        """
+
     def longest_prefix(self, query: str) -> tuple[str, int] | None:
         """The longest key that is a prefix of ``query``, or ``None`` -- the longest match."""
 
@@ -848,6 +861,19 @@ class DoubleArrayIndex:
         ``common_prefix`` that a dictionary segmenter runs at every character: one call per text
         instead of one per character, which is where a loop over the characters spends its time.
         Offsets count characters. The empty key, if the index holds it, is not reported.
+        """
+
+    def matches(self, text: str, *, word_boundary: bool = False) -> list[tuple[int, int, int]]:
+        """The keys found in ``text`` by a leftmost-longest scan, as ``(start, end, id)``.
+
+        At each start the longest key wins, the scan goes on after its end, and a start where no
+        key begins moves one character on. The matches do not overlap and come in text order;
+        offsets count characters; the empty key is never one. With ``word_boundary=True`` a match
+        must also begin and end beside a character that is not a word character (alphanumeric, or
+        ``_``) or at an edge of the text, and the longest key that does both wins. No case is
+        folded: ``casefold()`` the keys and the text alike to ignore case. The worst case is the
+        text's length times the longest key's: a walk from each start, not an Aho-Corasick
+        automaton.
         """
 
     def longest_prefix(self, query: str) -> tuple[str, int] | None:

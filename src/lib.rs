@@ -108,6 +108,7 @@ mod fst_bounds;
 mod fst_walk;
 mod inspect;
 mod labels;
+mod matching;
 mod offsets;
 mod overlay;
 mod packed;
@@ -122,6 +123,7 @@ pub use dict_index::{DictIndex, DictLayout, DictProfile, DictSections};
 pub use double_array::DoubleArrayIndex;
 pub use estimate::{Estimate, Kind, Needs, Objective, Plan, Workload, plan, plan_file, plan_for};
 pub use inspect::{BlobInfo, BlobKind, OverlayInfo, inspect, inspect_file};
+pub use matching::MatchBoundary;
 pub use overlay::{Overlay, OverlayBase, OverlayExact, OverlayKeys};
 pub use string_index::StringIndex;
 
@@ -262,8 +264,9 @@ pub mod fuzzing {
     /// Load a `DoubleArrayIndex` blob both ways and query what loaded; `true` if the checked way
     /// did. Both loaders walk every slot before a query can read one, which is what lets the walks
     /// read without a bounds check — so this target queries, with probes spelled from the blob's
-    /// own characters: ids inside `[0, n)`, matches in order on character boundaries, and the
-    /// occurrence walk agreeing with the prefix walk from every character.
+    /// own characters: ids inside `[0, n)`, matches in order on character boundaries, the
+    /// occurrence walk agreeing with the prefix walk from every character, and the
+    /// leftmost-longest walk with the prefix walk from each start it reaches.
     pub fn load_double_array(bytes: &[u8]) -> bool {
         crate::DoubleArrayIndex::fuzz_load_and_query(bytes)
     }
@@ -378,8 +381,9 @@ pub mod fuzzing {
     /// **no input may panic out of this function**, and any index that does load must answer its
     /// own keys with their own ranks and decode each of them back, because the loader checked
     /// every node's outputs and bytes to say so. The walks that read the transducer lazily, a
-    /// field at a time, must also agree with `fst`'s own decoder on every key and one past it, and
-    /// a scan resumed after each key must start at the next one.
+    /// field at a time, must also agree with `fst`'s own decoder on every key and one past it, a
+    /// scan resumed after each key must start at the next one, and the leftmost-longest scan must
+    /// find each key in itself as one match, whole.
     pub fn parse_string(bytes: &[u8]) -> bool {
         let Ok(idx) = crate::StringIndex::from_untrusted_bytes(bytes) else {
             return false;
@@ -417,6 +421,21 @@ pub mod fuzzing {
                     lazy.last(),
                     Some(&(key.len(), id)),
                     "{q:?} does not end at {key:?}"
+                );
+            }
+            for boundary in [crate::MatchBoundary::Any, crate::MatchBoundary::Word] {
+                let mut matches = Vec::new();
+                idx.for_each_match(&key, boundary, |start, end, v| {
+                    matches.push((start, end, v))
+                });
+                let whole: &[_] = if key.is_empty() {
+                    &[]
+                } else {
+                    &[(0, key.len(), id)]
+                };
+                assert_eq!(
+                    matches, whole,
+                    "{key:?} is not its own one {boundary:?} match"
                 );
             }
             n += 1;

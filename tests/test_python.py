@@ -618,6 +618,61 @@ def test_occurrences_is_common_prefix_at_every_character_in_character_offsets():
         assert all(text[s:e] == keys[i] for s, e, i in want), text
 
 
+def _naive_matches(keys, text, word_boundary):
+    """The leftmost-longest scan from its definition, in character offsets."""
+    ids = {k: i for i, k in enumerate(sorted(set(keys)))}
+
+    def word(c):
+        return c.isalnum() or c == "_"
+
+    out, k = [], 0
+    while k < len(text):
+        fits = [
+            key
+            for key in ids
+            if key
+            and text.startswith(key, k)
+            and not (
+                word_boundary
+                and (
+                    (k > 0 and word(text[k - 1]))
+                    or (k + len(key) < len(text) and word(text[k + len(key)]))
+                )
+            )
+        ]
+        if fits:
+            key = max(fits, key=len)
+            out.append((k, k + len(key), ids[key]))
+            k += len(key)
+        else:
+            k += 1
+    return out
+
+
+def test_matches_is_the_leftmost_longest_scan_in_character_offsets():
+    # Multi-byte keys and keys across a space, the empty key held (never a match), and texts on
+    # both sides of the double array's 256-byte stack buffers.
+    keys = ["", "new", "new york", "york", "or", "中国", "中国人", "国人", "é", "éa", "a_b", "😀"]
+    texts = ["new york or newark", "中国人民", "xéab中国z", "", "a_b a_bc 😀new", "café éa"]
+    texts.append(" ".join(texts) * 20)
+    for cls in (lexindex.StringIndex, lexindex.DoubleArrayIndex):
+        idx = cls(keys)
+        for text in texts:
+            for word_boundary in (False, True):
+                want = _naive_matches(keys, text, word_boundary)
+                got = idx.matches(text, word_boundary=word_boundary)
+                assert got == want, (cls, text, word_boundary)
+                assert all(text[s:e] == sorted(set(keys))[i] for s, e, i in got)
+        assert idx.matches("new york or newark") == [(0, 8, 3), (9, 11, 4), (12, 15, 2)]
+        assert idx.matches("new york or newark", word_boundary=True) == [(0, 8, 3), (9, 11, 4)]
+        # No case is folded; casefold both sides to ignore case.
+        assert idx.matches("NEW YORK") == []
+        folded = cls(k.casefold() for k in keys)
+        assert folded.matches("NEW YORK".casefold()) == [(0, 8, 3)]
+        with pytest.raises(TypeError):
+            idx.matches("new york", True)
+
+
 def test_dict_index_build_to_file_writes_what_the_constructor_would(tmp_path):
     words = [f"token-{i * 7919 % 10007:05}" for i in range(20_000)]  # duplicates fold
     distinct = sorted(set(words))

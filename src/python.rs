@@ -38,7 +38,8 @@
 //! them.
 
 use crate::{
-    DictIndex, DictLayout, DictProfile, DoubleArrayIndex, IndexError, Overlay, StringIndex,
+    DictIndex, DictLayout, DictProfile, DoubleArrayIndex, IndexError, MatchBoundary, Overlay,
+    StringIndex,
 };
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{
@@ -58,6 +59,15 @@ use std::sync::Arc;
 
 #[cfg(feature = "mph")]
 use crate::{ClosedHashIndex, CompactHashIndex, HashedDictIndex, PerfectHashIndex};
+
+/// The boundary `matches(word_boundary=...)` names.
+fn boundary(word_boundary: bool) -> MatchBoundary {
+    if word_boundary {
+        MatchBoundary::Word
+    } else {
+        MatchBoundary::Any
+    }
+}
 
 /// Collect any Python iterable of `str` — list, tuple, generator, an open file — into borrowed
 /// strings. `Vec<PyBackedStr>` as a parameter would accept only sequences, which rules out building
@@ -571,6 +581,30 @@ impl PyStringIndex {
                     }
                 });
             }
+            out
+        })
+    }
+
+    /// The keys found in `text` by a leftmost-longest scan, as `(start, end, id)` with
+    /// `text[start:end]` the key: at each start the longest key wins, the scan goes on after its
+    /// end, and a start where no key begins moves one character on. The matches do not overlap
+    /// and come in text order; offsets count characters, as a `str` is indexed; the empty key is
+    /// never one. With `word_boundary=True` a match must also begin and end beside a
+    /// character that is not a word character (alphanumeric, or `_`) or at an edge of the text,
+    /// and the longest key that does both wins. No case is folded: `casefold()` the keys and the
+    /// text alike for a match that ignores case. The worst case is the text's length times the
+    /// longest key's: this is a walk from each start, not an Aho-Corasick automaton.
+    #[pyo3(signature = (text, *, word_boundary=false))]
+    fn matches(&self, py: Python<'_>, text: &str, word_boundary: bool) -> Vec<(usize, usize, u64)> {
+        py.detach(|| {
+            let mut out = Vec::new();
+            let (mut seen_bytes, mut seen_chars) = (0, 0);
+            self.inner
+                .for_each_match(text, boundary(word_boundary), |start, end, id| {
+                    let start_char = seen_chars + text[seen_bytes..start].chars().count();
+                    (seen_bytes, seen_chars) = (end, start_char + text[start..end].chars().count());
+                    out.push((start_char, seen_chars, id));
+                });
             out
         })
     }
@@ -2941,6 +2975,27 @@ impl PyDoubleArrayIndex {
             let mut out = Vec::new();
             self.inner
                 .for_each_occurrence_in_chars(text, |start, end, id| out.push((start, end, id)));
+            out
+        })
+    }
+
+    /// The keys found in `text` by a leftmost-longest scan, as `(start, end, id)` with
+    /// `text[start:end]` the key: at each start the longest key wins, the scan goes on after its
+    /// end, and a start where no key begins moves one character on. The matches do not overlap
+    /// and come in text order; offsets count characters, as a `str` is indexed; the empty key is
+    /// never one. With `word_boundary=True` a match must also begin and end beside a
+    /// character that is not a word character (alphanumeric, or `_`) or at an edge of the text,
+    /// and the longest key that does both wins. No case is folded: `casefold()` the keys and the
+    /// text alike for a match that ignores case. The worst case is the text's length times the
+    /// longest key's: this is a walk from each start, not an Aho-Corasick automaton.
+    #[pyo3(signature = (text, *, word_boundary=false))]
+    fn matches(&self, py: Python<'_>, text: &str, word_boundary: bool) -> Vec<(usize, usize, u64)> {
+        py.detach(|| {
+            let mut out = Vec::new();
+            self.inner
+                .for_each_match_in_chars(text, boundary(word_boundary), |start, end, id| {
+                    out.push((start, end, id));
+                });
             out
         })
     }
