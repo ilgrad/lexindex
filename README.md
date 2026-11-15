@@ -60,7 +60,7 @@ none is quoted here without the others; every loss measured so far is listed
 | membership | exact | exact | `2^-bits` false positives ² | `2^-bits` false positives | none: closed vocabulary | exact | exact |
 | `Overlay` edits | ✅ | — | — | ✅ | — | ✅ | — |
 | zero-copy `load_mmap` | ✅ | ✅ ¹ | ✅ ¹ | ✅ | — | ✅ | ✅ |
-| **bytes/key**, 480 k English words | 5.95 | **2.62** | 5.24 · 6.24 at 8 bits | **1.24** · 0.74 at 4 bits | **0.24** | 9.25 | 24.42 · 15.62 on jieba's Chinese lexicon |
+| **bytes/key**, 480 k English words | 5.95 | **2.62** | 5.24 · 6.24 at 8 bits | **1.24** · 0.74 at 4 bits | **0.24** | 9.25 | 24.41 · 15.62 on jieba's Chinese lexicon |
 | `id`, 1 M word bigrams | 256 ns | 383 ns | 82 ns · `id_unchecked` 71 | 68 ns | the bare perfect hash | 107 ns · `id_unchecked` 56 | 221 ns |
 | Cargo feature | — | — | `mph` | `mph` (default) | `mph` | `mph` | — |
 

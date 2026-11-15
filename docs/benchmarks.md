@@ -1600,7 +1600,7 @@ them, both calls, and every row returns `(key, id)` pairs where the structure ha
 
 | | bytes/key | `common_prefix` | `longest_prefix` |
 |---|---:|---:|---:|
-| **lexindex `DoubleArrayIndex`** | 24.42 | **468 ns** | **213 ns** |
+| **lexindex `DoubleArrayIndex`** | 24.41 | **468 ns** | **213 ns** |
 | **lexindex `StringIndex`** | 5.95 | 491 | 273 |
 | `dawg2`, keys only | 23.96 | 544 | 590 |
 | `datrie` | 30.69 | 693 | 337 |
