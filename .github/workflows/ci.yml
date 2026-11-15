@@ -253,6 +253,59 @@ jobs:
   # not `test`: there is no 32-bit runner to execute on, and the property is a compilation one --
   # what a 32-bit target could get wrong at runtime is a `u64 -> usize` truncation, and every one on
   # a load path is a `try_from` that fails identically at any width.
+  # `src/python.rs` is outside the floor in `rust`: the `python` feature is not in that build, and
+  # only the bindings' own tests reach it. They run here against an instrumented `maturin develop`.
+  python-coverage:
+    name: python coverage (src/python.rs, floor 94% lines)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-llvm-cov
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          # `uv.lock` is gitignored, so the cache's dependency glob matches nothing and the
+          # post-step would fail on it; off is exactly the v5 behaviour this job was written for.
+          enable-cache: false
+      - name: pytest over an instrumented build
+        env:
+          LEXINDEX_REQUIRE_NUMPY: "1"
+        run: |
+          set -euo pipefail
+          eval "$(cargo llvm-cov show-env --sh)"
+          cargo llvm-cov clean --workspace
+          uv venv --python 3.13
+          export VIRTUAL_ENV=$PWD/.venv
+          uv pip install maturin pytest numpy pyarrow
+          .venv/bin/maturin develop --uv
+          .venv/bin/python -m pytest tests/test_python.py -q
+          cargo llvm-cov report --lcov --output-path python.lcov
+      - name: src/python.rs line floor (94%)
+        run: |
+          python3 - <<'EOF'
+          import sys
+
+          found, lines, hit = False, 0, 0
+          with open("python.lcov", encoding="utf-8") as lcov:
+              for line in lcov:
+                  if line.startswith("SF:"):
+                      found = line.rstrip().endswith("/src/python.rs")
+                  elif found and line.startswith("LF:"):
+                      lines = int(line[3:])
+                  elif found and line.startswith("LH:"):
+                      hit = int(line[3:])
+          if not lines:
+              sys.exit("src/python.rs is not in the report")
+          print(f"src/python.rs: {hit} of {lines} lines, {100 * hit / lines:.2f} %")
+          sys.exit(100 * hit < 94 * lines)
+          EOF
+
   capi:
     name: c abi (header in sync · clippy · test · a C caller)
     runs-on: ubuntu-latest
