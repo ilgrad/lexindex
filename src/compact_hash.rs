@@ -1545,6 +1545,11 @@ impl CompactHashIndex {
     }
 
     /// [`ids_of`](Self::ids_of) for keys of any bytes, UTF-8 or not.
+    ///
+    /// The name means byte *keys* here. The Python method of the same name is another thing: it
+    /// takes keys, `str` or `bytes`, and returns the ids packed into one `bytes` buffer. This
+    /// method's Python counterpart is `ids_of`, which takes byte keys as every Python lookup of
+    /// this index does.
     pub fn ids_of_bytes<B: AsRef<[u8]>>(&self, keys: &[B]) -> Vec<Option<u32>> {
         self.ids_of_with(keys.len(), |i| keys[i].as_ref())
     }

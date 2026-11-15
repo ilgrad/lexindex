@@ -372,7 +372,9 @@ membership or `id → key`, or `StringIndex` when you need order or fuzzy/prefix
 
 **Byte keys.** This index and `ClosedHashIndex` store no key, so they take `bytes` (in Rust `&[u8]`,
 through the `_bytes` forms: `build_bits_bytes`, `build_bits_to_file_bytes`, `id_bytes`,
-`id_unchecked_bytes`, `contains_bytes`, `ids_of_bytes`) as they take `str`.
+`id_unchecked_bytes`, `contains_bytes`, `ids_of_bytes`) as they take `str`. One name means two
+things across the languages: Rust's `ids_of_bytes` takes byte keys, while Python's returns the
+ids packed into `bytes` and, on these two indexes, takes keys of either kind.
 [`examples/byte_vocab.py`](https://github.com/ilgrad/lexindex/blob/main/examples/byte_vocab.py)
 maps a byte-level BPE vocabulary to its ranks, many of its tokens not UTF-8, and encodes with
 it. Not offered: the five indexes that store keys (the [design notes](design.md#keys-are-bytes)

@@ -353,6 +353,10 @@ impl PyStringIndex {
     ///
     /// Native endianness — unlike the blobs, which are little-endian everywhere — because the
     /// buffer is meant for `np.frombuffer` on the machine that produced it, not for the wire.
+    ///
+    /// The ``bytes`` in the name is the output format, not the keys': keys here are ``str``.
+    /// ``bytes`` keys are taken by every lookup of ``CompactHashIndex`` and ``ClosedHashIndex``,
+    /// this method of theirs included.
     fn ids_of_bytes<'py>(&self, py: Python<'py>, keys: Vec<PyBackedStr>) -> Bound<'py, PyBytes> {
         let packed = py.detach(|| {
             let mut out = Vec::with_capacity(keys.len() * 8);
@@ -1015,6 +1019,10 @@ impl PyPerfectHashIndex {
     ///
     /// Native endianness — unlike the blobs, which are little-endian everywhere — because the
     /// buffer is meant for `np.frombuffer` on the machine that produced it, not for the wire.
+    ///
+    /// The ``bytes`` in the name is the output format, not the keys': keys here are ``str``.
+    /// ``bytes`` keys are taken by every lookup of ``CompactHashIndex`` and ``ClosedHashIndex``,
+    /// this method of theirs included.
     fn ids_of_bytes<'py>(
         &self,
         py: Python<'py>,
@@ -1445,6 +1453,9 @@ impl PyCompactHashIndex {
     ///
     /// Native endianness — unlike the blobs, which are little-endian everywhere — because the
     /// buffer is meant for `np.frombuffer` on the machine that produced it, not for the wire.
+    ///
+    /// The ``bytes`` in the name is the output format, not the keys': keys are ``str`` or
+    /// ``bytes``, as every lookup of this index and of ``ClosedHashIndex`` takes them.
     fn ids_of_bytes<'py>(
         &self,
         py: Python<'py>,
@@ -1709,6 +1720,9 @@ impl PyClosedHashIndex {
     /// Batched `id` packed into a `bytes` buffer instead of a list: one 4-byte native-endian item
     /// per key, aligned with `keys`, for `np.frombuffer(buf, dtype=index.ID_DTYPE)`. No item stands
     /// for an absent key, because this index never reports one.
+    ///
+    /// The ``bytes`` in the name is the output format, not the keys': keys are ``str`` or
+    /// ``bytes``, as every lookup of this index and of ``CompactHashIndex`` takes them.
     fn ids_of_bytes<'py>(&self, py: Python<'py>, keys: Vec<ByteKey>) -> Bound<'py, PyBytes> {
         let packed = py.detach(|| {
             let mut out = Vec::with_capacity(keys.len() * 4);
@@ -2138,6 +2152,10 @@ impl PyDictIndex {
     /// Batched `id` packed into a `bytes` buffer instead of a list: one 8-byte native-endian item
     /// per key, aligned with `keys`, `MISSING_ID` where a key is absent, for
     /// `np.frombuffer(buf, dtype=index.ID_DTYPE)`.
+    ///
+    /// The ``bytes`` in the name is the output format, not the keys': keys here are ``str``.
+    /// ``bytes`` keys are taken by every lookup of ``CompactHashIndex`` and ``ClosedHashIndex``,
+    /// this method of theirs included.
     fn ids_of_bytes<'py>(&self, py: Python<'py>, keys: Vec<PyBackedStr>) -> Bound<'py, PyBytes> {
         let packed = py.detach(|| {
             let mut out = Vec::with_capacity(keys.len() * 8);
@@ -2486,6 +2504,10 @@ impl PyHashedDictIndex {
     /// Batched `id` packed into a `bytes` buffer instead of a list: one 8-byte native-endian item
     /// per key, aligned with `keys`, `MISSING_ID` where a key is absent, for
     /// `np.frombuffer(buf, dtype=index.ID_DTYPE)`.
+    ///
+    /// The ``bytes`` in the name is the output format, not the keys': keys here are ``str``.
+    /// ``bytes`` keys are taken by every lookup of ``CompactHashIndex`` and ``ClosedHashIndex``,
+    /// this method of theirs included.
     fn ids_of_bytes<'py>(&self, py: Python<'py>, keys: Vec<PyBackedStr>) -> Bound<'py, PyBytes> {
         let packed = py.detach(|| {
             let mut out = Vec::with_capacity(keys.len() * 8);

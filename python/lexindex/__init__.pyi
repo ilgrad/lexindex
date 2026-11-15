@@ -89,6 +89,10 @@ class StringIndex:
         One 8-byte native-endian item per key, aligned with ``keys``, ``MISSING_ID`` where a
         key is absent. ``np.frombuffer(buf, dtype=index.ID_DTYPE)`` shares the memory rather than
         copying it; ``ids_of`` has to build one Python ``int`` per key, which is what this avoids.
+
+        The ``bytes`` in the name is the output format, not the keys': keys here are ``str``.
+        ``bytes`` keys are taken by every lookup of ``CompactHashIndex`` and ``ClosedHashIndex``,
+        this method of theirs included.
         """
 
     def ids_into(self, keys: Sequence[str], out: Buffer) -> None:
@@ -253,6 +257,10 @@ class PerfectHashIndex:
         One 4-byte native-endian item per key, aligned with ``keys``, ``MISSING_ID`` where a
         key is absent. ``np.frombuffer(buf, dtype=index.ID_DTYPE)`` shares the memory rather than
         copying it; ``ids_of`` has to build one Python ``int`` per key, which is what this avoids.
+
+        The ``bytes`` in the name is the output format, not the keys': keys here are ``str``.
+        ``bytes`` keys are taken by every lookup of ``CompactHashIndex`` and ``ClosedHashIndex``,
+        this method of theirs included.
         """
 
     def ids_into(self, keys: Sequence[str], out: Buffer) -> None:
@@ -373,6 +381,9 @@ class CompactHashIndex:
         One 4-byte native-endian item per key, aligned with ``keys``, ``MISSING_ID`` where a
         key is absent. ``np.frombuffer(buf, dtype=index.ID_DTYPE)`` shares the memory rather than
         copying it; ``ids_of`` has to build one Python ``int`` per key, which is what this avoids.
+
+        The ``bytes`` in the name is the output format, not the keys': keys are ``str`` or
+        ``bytes``, as every lookup of this index and of ``ClosedHashIndex`` takes them.
         """
 
     def ids_into(self, keys: Sequence[str | bytes], out: Buffer) -> None:
@@ -453,7 +464,10 @@ class ClosedHashIndex:
     def ids_of(self, keys: Sequence[str | bytes]) -> list[int]: ...
     def ids_of_bytes(self, keys: Sequence[str | bytes]) -> bytes:
         """Batched ``id`` packed into a buffer: one 4-byte native-endian item per key, aligned
-        with ``keys``, for ``np.frombuffer(buf, dtype=index.ID_DTYPE)``."""
+        with ``keys``, for ``np.frombuffer(buf, dtype=index.ID_DTYPE)``.
+
+        The ``bytes`` in the name is the output format, not the keys': keys are ``str`` or
+        ``bytes``, as every lookup of this index and of ``CompactHashIndex`` takes them."""
 
     def ids_into(self, keys: Sequence[str | bytes], out: Buffer) -> None:
         """``ids_of_bytes`` written into memory the caller owns: any writable C-contiguous
@@ -610,7 +624,11 @@ class DictIndex:
     def ids_of_bytes(self, keys: Sequence[str]) -> bytes:
         """Batched ``id`` packed into a buffer: one 8-byte native-endian item per key, aligned
         with ``keys``, ``MISSING_ID`` where a key is absent, for
-        ``np.frombuffer(buf, dtype=index.ID_DTYPE)``."""
+        ``np.frombuffer(buf, dtype=index.ID_DTYPE)``.
+
+        The ``bytes`` in the name is the output format, not the keys': keys here are ``str``.
+        ``bytes`` keys are taken by every lookup of ``CompactHashIndex`` and ``ClosedHashIndex``,
+        this method of theirs included."""
 
     def ids_into(self, keys: Sequence[str], out: Buffer) -> None:
         """``ids_of_bytes`` written into memory the caller owns: any writable C-contiguous
@@ -710,7 +728,11 @@ class HashedDictIndex:
     def ids_of_bytes(self, keys: Sequence[str]) -> bytes:
         """Batched ``id`` packed into a buffer: one 8-byte native-endian item per key, aligned
         with ``keys``, ``MISSING_ID`` where a key is absent, for
-        ``np.frombuffer(buf, dtype=index.ID_DTYPE)``."""
+        ``np.frombuffer(buf, dtype=index.ID_DTYPE)``.
+
+        The ``bytes`` in the name is the output format, not the keys': keys here are ``str``.
+        ``bytes`` keys are taken by every lookup of ``CompactHashIndex`` and ``ClosedHashIndex``,
+        this method of theirs included."""
 
     def ids_into(self, keys: Sequence[str], out: Buffer) -> None:
         """``ids_of_bytes`` written into memory the caller owns: any writable C-contiguous
