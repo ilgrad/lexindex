@@ -267,10 +267,13 @@ impl DictIndex {
             }
             // The block start is one load and the data it names another, so they are pulled in as
             // two passes rather than one: the second cannot be issued until the first has landed.
+            // The block's microblock offsets and route words are addressed by `b` alone, so they
+            // go with the first.
             for &b in bound.iter().take(m) {
                 if b > 0 {
                     self.blocks.prefetch(b - 1);
                 }
+                self.prefetch_block(b);
             }
             // A block's entries are contiguous, so the whole run is pulled in, not just its first
             // line: at 128 keys a block is several lines and the scan walks all of them.
