@@ -38,6 +38,7 @@ let open = plan(&keys, Needs::default())?;
 let closed = plan(&keys, Needs::default().closed_vocabulary())?;
 ```
 
+<!-- not run: the 4.x and the 5.0 calls side by side -->
 ```python
 # 4.x
 opened = lexindex.plan(keys, exact=True)
@@ -138,6 +139,7 @@ for row in p.pareto() {
 }
 ```
 
+<!-- fence setup: import lexindex; keys = ["apple", "banana", "cherry"] -->
 ```python
 p = lexindex.plan(keys, closed_vocabulary=True)
 p["best"]["micro"], p["best"]["resident_bytes"], p["best"]["build_secs"]
@@ -184,6 +186,7 @@ ov.retire_id(typo);
 
 Python has no compile time, so the same call raises a `TypeError` that names the base:
 
+<!-- not run: the 5.0 call that raises the TypeError it describes -->
 ```python
 ov = lexindex.Overlay(lexindex.CompactHashIndex(keys, fingerprint_bits=32))
 typo = ov.add("typo")
@@ -261,6 +264,7 @@ same `keys.txt`.
 A `PerfectHashIndex` gives every key a new id. The dump is in old-id order, so a line's number is
 the key's old id, and a program that stored ids can build its map from that:
 
+<!-- fence setup: import lexindex; open("keys.txt", "w", encoding="utf-8").write("apple\nbanana\n"); lexindex.PerfectHashIndex(["apple", "banana"]).save("new.blob") -->
 ```python
 new = lexindex.PerfectHashIndex.load("new.blob")
 new_id = [new.id(line.rstrip("\n")) for line in open("keys.txt", encoding="utf-8", newline="\n")]

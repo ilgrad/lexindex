@@ -93,6 +93,7 @@ writable.
 
 ## `StringIndex` — ordered, FST-backed
 
+<!-- fence setup: open("sorted-keys.txt", "w").write("apple\nbanana\n"); unsorted = ["banana", "apple"] -->
 ```python
 import lexindex
 
@@ -194,6 +195,7 @@ no intermediate `Vec` at all.
 
 ### Persistence and zero-copy loading
 
+<!-- fence setup: idx.save("theirs.bix") -->
 ```python
 idx.save("catalog.bix")                            # write a flat, relocatable blob
 idx = lexindex.StringIndex.load("catalog.bix")     # read it back into RAM
@@ -246,6 +248,7 @@ matching one can **panic** instead of returning. In Python that surfaces as
 `pyo3_runtime.PanicException`, which derives from `BaseException` and so slips past
 `except ValueError`.
 
+<!-- not run: two alternatives, each over a blob of its own kind -->
 ```python
 idx = lexindex.StringIndex.from_untrusted_bytes(data)          # a blob someone else wrote
 ov = lexindex.Overlay.from_untrusted_bytes(data, lexindex.StringIndex)   # …or one wrapping it
@@ -284,6 +287,7 @@ blob from before 1.0 is a `ValueError` naming the type to rebuild.
 
 ## `PerfectHashIndex` — exact lookup with `id → key`
 
+<!-- fence setup: open("keys.txt", "w").write("alpha\nbeta\n"); stop_words = ["a", "an", "the"] -->
 ```python
 from lexindex import PerfectHashIndex
 
@@ -388,6 +392,7 @@ tokenizer over its own vocabulary, a join on a key column the index was built fr
 
 ## `DictIndex` — ordered, every key stored, 51 % below `StringIndex`
 
+<!-- fence setup: words_list = ["apple", "banana", "cherry"]; path_list = ["/usr/lib", "/usr/share"]; open("words.txt", "w").write("apple\nbanana\n") -->
 ```python
 from lexindex import DictIndex
 
@@ -559,6 +564,7 @@ Every index is built once from the whole key set, so adding a single key has alw
 rebuilding for the whole corpus. An overlay wraps one with the keys added since and the ids retired
 from it. The base is shared, not copied: it stays usable, and several overlays can sit on one index.
 
+<!-- fence setup: from lexindex import PerfectHashIndex; PerfectHashIndex(["typo", "word"]).save("vocab.bmp") -->
 ```python
 from lexindex import Overlay, PerfectHashIndex
 
@@ -577,6 +583,7 @@ n = back.compact_to_file("vocab2.bmp")               # the same rebuilt base, st
 A table indexed by id has to move with the keys. `compact_with_remap` is what makes that one step
 rather than a re-derivation from the keys:
 
+<!-- fence setup: import numpy as np; payload = np.arange(2 * ov.id_space()).reshape(-1, 2) -->
 ```python
 import numpy as np
 
@@ -627,6 +634,7 @@ cannot mislead it. An id at or above `id_space()`, or one already retired, is
 or `array` rather than for a loop, `ids_of_bytes` skips that: it returns the same answers packed as
 native-endian fixed-width items, and `np.frombuffer` shares the memory instead of copying it.
 
+<!-- fence setup: probes = ["apple", "nope"] -->
 ```python
 import numpy as np
 
@@ -647,6 +655,7 @@ C-contiguous buffer of `ID_DTYPE` items will do; a read-only, strided or wrongly
 `BufferError`, and one shorter than `keys` raises `ValueError`. The first `len(keys)` items are
 written and the rest are left as they were.
 
+<!-- fence setup: batch, batches, consume = 2, [["apple", "nope"]], len -->
 ```python
 out = np.empty(batch, dtype=idx.ID_DTYPE)    # allocate once
 for probes in batches:                       # each of exactly `batch` keys
@@ -709,6 +718,7 @@ Keys are strings, and a sequence of token ids is one without any conversion of n
 is a string of n characters. A vocabulary that reaches the surrogate range (Llama 3's 128 256)
 moves the ids from U+D800 up past it:
 
+<!-- fence setup: ids = list(range(100)) -->
 ```python
 def scalar(token: int) -> str:
     # ids below 0xD800 map to themselves, the rest to 0xE000 and up: 1 112 064 ids in all

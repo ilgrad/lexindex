@@ -8,6 +8,7 @@ built once and stored in a file, and map the ids back to their keys.
 pip install lexindex-polars
 ```
 
+<!-- fence setup: import polars as pl; catalog = ["b", "a", "b"]; df = pl.DataFrame({"track": ["a", "c"]}) -->
 ```python
 import lexindex as lx
 import polars as pl
