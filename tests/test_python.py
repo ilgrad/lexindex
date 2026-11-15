@@ -1913,11 +1913,15 @@ def test_plan_leaves_out_what_cannot_answer():
         "HashedDictIndex",
         "StringIndex",
     }
-    assert {e["kind"] for e in lexindex.plan(keys, ordered=True)["estimates"]} == {
+    # Ordered ids without prefix queries admit the perfect hash with sorted ids.
+    ordered = lexindex.plan(keys, ordered=True)
+    assert {e["kind"] for e in ordered["estimates"]} == {
         "DictIndex",
         "HashedDictIndex",
+        "PerfectHashIndex",
         "StringIndex",
     }
+    assert "with sorted ids" in ordered["text"]
     assert {e["kind"] for e in lexindex.plan(keys, common_prefix=True)["estimates"]} == {
         "DictIndex",
         "DoubleArrayIndex",
@@ -2103,6 +2107,42 @@ def test_perfect_hash_fingerprints(tmp_path):
     q = tmp_path / "plain.bmp"
     lexindex.PerfectHashIndex.build_to_file(lambda: iter(keys), q)
     assert not lexindex.PerfectHashIndex.load(q).has_fingerprints()
+
+
+def test_perfect_hash_sorted_ids(tmp_path):
+    keys = [f"key-{i:05}" for i in range(3000)] + ["é", "zz" * 60]
+    ranked = sorted(keys, key=lambda k: k.encode())
+    for revision in ("shared", "own"):
+        idx = lexindex.PerfectHashIndex(keys, sorted_ids=True, hash_revision=revision)
+        assert idx.has_sorted_ids() and not idx.has_fingerprints()
+        assert [idx.id(k) for k in ranked] == list(range(len(ranked)))
+        assert [idx.key(i) for i in range(len(ranked))] == ranked
+        assert idx.ids_of(ranked) == list(range(len(ranked)))
+        assert idx.id("key-x") is None
+        back = lexindex.PerfectHashIndex.from_bytes(idx.to_bytes())
+        assert back.has_sorted_ids() and back.id(ranked[7]) == 7
+        p = tmp_path / f"ranked-{revision}.bmp"
+        n = lexindex.PerfectHashIndex.build_to_file(
+            lambda: iter(ranked), p, sorted_ids=True, hash_revision=revision
+        )
+        assert n == len(ranked) and p.read_bytes() == idx.to_bytes()
+        assert lexindex.PerfectHashIndex.load_mmap(p).key(3) == ranked[3]
+    keyless = lexindex.PerfectHashIndex(keys, sorted_ids=True, key_lookup=False)
+    assert keyless.id(ranked[5]) == 5 and keyless.key(5) is None
+    assert len(keyless.to_bytes()) < len(
+        lexindex.PerfectHashIndex(keys, sorted_ids=True).to_bytes()
+    )
+    own = lexindex.PerfectHashIndex(keys, hash_revision="own")
+    assert not own.has_sorted_ids() and own.key(own.id("é")) == "é"
+    assert not lexindex.PerfectHashIndex(keys).has_sorted_ids()
+    with pytest.raises(ValueError, match="hash_revision"):
+        lexindex.PerfectHashIndex(keys, hash_revision="4x")
+    out_of_order = tmp_path / "out-of-order.bmp"
+    with pytest.raises(ValueError):
+        lexindex.PerfectHashIndex.build_to_file(
+            lambda: iter(keys[::-1]), out_of_order, sorted_ids=True
+        )
+    assert not out_of_order.exists()
 
 
 class _Utf8Column:

@@ -806,18 +806,28 @@ impl PyPerfectHashIndex {
     /// Build from an iterable of strings (duplicates removed; ids are arbitrary dense slots).
     /// `fingerprints=True` stores one more byte per key so that a lookup of an absent key stops
     /// after one cache miss instead of two — for a workload that is mostly misses.
+    ///
+    /// ``sorted_ids=True`` numbers the keys in sorted order instead, as ``StringIndex`` does: the
+    /// rank is stored beside each key, and ``key(id)`` reads a table from id to slot that
+    /// ``key_lookup=False`` leaves out (``key`` then answers ``None``). ``hash_revision="own"``
+    /// keys the index on its own hash, cheaper on long keys. Any of the three writes a blob that
+    /// lexindex 5.2 and later read.
     #[new]
-    #[pyo3(signature = (items, *, fingerprints=false))]
-    fn new(py: Python<'_>, items: &Bound<'_, PyAny>, fingerprints: bool) -> PyResult<Self> {
+    #[pyo3(signature = (
+        items, *, fingerprints=false, sorted_ids=false, key_lookup=true, hash_revision="shared"
+    ))]
+    fn new(
+        py: Python<'_>,
+        items: &Bound<'_, PyAny>,
+        fingerprints: bool,
+        sorted_ids: bool,
+        key_lookup: bool,
+        hash_revision: &str,
+    ) -> PyResult<Self> {
+        let options = perfect_options(fingerprints, sorted_ids, key_lookup, hash_revision)?;
         let items = collect_strs(items)?;
         let inner = py
-            .detach(|| {
-                if fingerprints {
-                    PerfectHashIndex::build_with_fingerprints(items.iter())
-                } else {
-                    PerfectHashIndex::build(items.iter())
-                }
-            })
+            .detach(|| PerfectHashIndex::build_with_options(items.iter(), options))
             .map_err(to_py)?;
         Ok(Self {
             inner: Arc::new(inner),
@@ -833,13 +843,24 @@ impl PyPerfectHashIndex {
     /// never the iterable itself (that is a `TypeError`). Keys must be distinct; a repeated key, or
     /// a second pass that yields different keys, is refused with `ValueError` and `path` is left
     /// untouched. Runs with the GIL held throughout: every key comes from a Python iterator.
+    ///
+    /// The keyword arguments are the constructor's. With ``sorted_ids=True`` the source must
+    /// yield its keys in strictly increasing order (of their UTF-8 bytes), since a key's id is its
+    /// place in it; a source out of order is a ``ValueError``.
     #[staticmethod]
-    #[pyo3(signature = (source, path, *, fingerprints=false))]
+    #[pyo3(signature = (
+        source, path, *, fingerprints=false, sorted_ids=false, key_lookup=true,
+        hash_revision="shared"
+    ))]
     fn build_to_file<'py>(
         source: &Bound<'py, PyAny>,
         path: PathBuf,
         fingerprints: bool,
+        sorted_ids: bool,
+        key_lookup: bool,
+        hash_revision: &str,
     ) -> PyResult<usize> {
+        let options = perfect_options(fingerprints, sorted_ids, key_lookup, hash_revision)?;
         if !source.is_callable() {
             return Err(pyo3::exceptions::PyTypeError::new_err(
                 "build_to_file() takes a zero-argument callable that returns an iterable of str \
@@ -874,7 +895,7 @@ impl PyPerfectHashIndex {
                     Ok(())
                 }
             },
-            crate::PerfectHashOptions::new().with_fingerprints(fingerprints),
+            options,
         );
         if let Some(e) = err.borrow_mut().take() {
             return Err(e);
@@ -901,6 +922,11 @@ impl PyPerfectHashIndex {
     /// Whether the index was built with `fingerprints=True`.
     fn has_fingerprints(&self) -> bool {
         self.inner.has_fingerprints()
+    }
+
+    /// Whether the index was built with ``sorted_ids=True``: its ids are the keys' ranks.
+    fn has_sorted_ids(&self) -> bool {
+        self.inner.options().sorted_ids
     }
 
     fn __contains__(&self, key: &str) -> bool {
@@ -3657,6 +3683,30 @@ fn py_plan<'py>(
     d.set_item("thin", plan.thin())?;
     d.set_item("text", plan.to_string())?;
     Ok(d)
+}
+
+/// A `PerfectHashIndex` build's keyword arguments as the Rust options.
+#[cfg(feature = "mph")]
+fn perfect_options(
+    fingerprints: bool,
+    sorted_ids: bool,
+    key_lookup: bool,
+    hash_revision: &str,
+) -> PyResult<crate::PerfectHashOptions> {
+    let hash = match hash_revision {
+        "shared" => crate::HashRevision::Shared,
+        "own" => crate::HashRevision::Own,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "perfect-hash: hash_revision must be 'shared' or 'own', not {other:?}"
+            )));
+        }
+    };
+    Ok(crate::PerfectHashOptions::new()
+        .with_fingerprints(fingerprints)
+        .with_sorted_ids(sorted_ids)
+        .with_key_lookup(key_lookup)
+        .with_hash(hash))
 }
 
 /// `objective=`: a ranking by name, or a workload as a mapping from operation to weight.

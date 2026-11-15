@@ -206,15 +206,32 @@ class PerfectHashIndex:
     to the key's offset, so a lookup of an **absent** key stops after one cache miss instead of two
     (the key itself is never read, 255 times in 256). Members cost the same and get the same ids.
     For a workload that is mostly misses -- a stop list, a block list, a "seen before" check.
+
+    ``sorted_ids=True`` numbers the keys in sorted order, as ``StringIndex`` does, with the rank
+    stored beside each key; ``key(id)`` then reads a table from id to slot, which
+    ``key_lookup=False`` leaves out (``key`` answers ``None``). ``hash_revision="own"`` keys the
+    index on its own hash, cheaper on long keys. Any of the three writes a blob lexindex 5.2 and
+    later read.
     """
 
-    def __new__(cls, items: Iterable[str], *, fingerprints: bool = False) -> PerfectHashIndex: ...
+    def __new__(
+        cls,
+        items: Iterable[str],
+        *,
+        fingerprints: bool = False,
+        sorted_ids: bool = False,
+        key_lookup: bool = True,
+        hash_revision: Literal["shared", "own"] = "shared",
+    ) -> PerfectHashIndex: ...
     @staticmethod
     def build_to_file(
         source: Callable[[], Iterable[str]],
         path: str | os.PathLike[str],
         *,
         fingerprints: bool = False,
+        sorted_ids: bool = False,
+        key_lookup: bool = True,
+        hash_revision: Literal["shared", "own"] = "shared",
     ) -> int:
         """Build straight to ``path`` without ever holding the keys; returns the number written.
 
@@ -227,6 +244,9 @@ class PerfectHashIndex:
 
         An output whose key arena exceeds 32 MB is written through a spill file alongside it, so
         roughly 2.2x the output size must be free in the target directory until the build finishes.
+
+        With ``sorted_ids=True`` the source must yield its keys in strictly increasing order of
+        their UTF-8 bytes; a source out of order raises ``ValueError``.
         """
     def __len__(self) -> int: ...
     def __repr__(self) -> str: ...
@@ -234,6 +254,8 @@ class PerfectHashIndex:
     def is_empty(self) -> bool: ...
     def has_fingerprints(self) -> bool:
         """Whether the index was built with ``fingerprints=True``."""
+    def has_sorted_ids(self) -> bool:
+        """Whether the index was built with ``sorted_ids=True``: its ids are the keys' ranks."""
     def id(self, key: str) -> int | None: ...
     def id_unchecked(self, key: str) -> int: ...
     def contains(self, key: str) -> bool: ...
