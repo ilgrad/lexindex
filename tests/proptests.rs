@@ -519,8 +519,9 @@ proptest! {
 #[cfg(feature = "mph")]
 mod mph {
     use super::{distinct_sorted, multibyte_keys};
-    use lexindex::{CompactHashIndex, PerfectHashIndex};
+    use lexindex::{ClosedHashIndex, CompactHashIndex, PerfectHashIndex};
     use proptest::prelude::*;
+    use std::collections::BTreeSet;
 
     fn check_perfect_hash_roundtrip(keys: &[String]) {
         let idx = PerfectHashIndex::build(keys).unwrap();
@@ -643,6 +644,44 @@ mod mph {
             fp in prop::sample::select(vec![8u32, 16, 32]),
         ) {
             check_compact_no_false_negative(&keys, fp);
+        }
+
+        /// Byte keys, most of them not UTF-8, against the set of them: both keyless indexes give
+        /// every distinct key its own id in `[0, n)`, the batch agrees with the single lookups,
+        /// and `CompactHashIndex` never answers a member `None`. A key that is UTF-8 answers the
+        /// same through the `&str` forms.
+        #[test]
+        fn byte_keys_are_ids_of_the_set_of_them(
+            keys in prop::collection::vec(prop::collection::vec(any::<u8>(), 0..6), 0..60),
+            fp in prop::sample::select(vec![8u32, 16, 32]),
+        ) {
+            let set: BTreeSet<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+            let compact = CompactHashIndex::build_bits_bytes(&keys, fp).unwrap();
+            let closed = ClosedHashIndex::build_bytes(&keys).unwrap();
+            prop_assert_eq!((compact.len(), closed.len()), (set.len(), set.len()));
+            let members: Vec<&[u8]> = set.iter().copied().collect();
+            let ids: Vec<u32> = members.iter().map(|k| compact.id_bytes(k).unwrap()).collect();
+            prop_assert_eq!(
+                compact.ids_of_bytes(&members),
+                ids.iter().map(|&id| Some(id)).collect::<Vec<_>>()
+            );
+            for (k, &id) in members.iter().zip(&ids) {
+                prop_assert!(compact.contains_bytes(k));
+                prop_assert_eq!(compact.id_unchecked_bytes(k), id);
+                if let Ok(s) = std::str::from_utf8(k) {
+                    prop_assert_eq!(compact.id(s), Some(id));
+                    prop_assert_eq!(closed.id(s), closed.id_bytes(k));
+                }
+            }
+            let closed_ids = closed.ids_of_bytes(&members);
+            prop_assert_eq!(
+                &closed_ids,
+                &members.iter().map(|k| closed.id_bytes(k)).collect::<Vec<_>>()
+            );
+            for mut ids in [ids, closed_ids] {
+                ids.sort_unstable();
+                prop_assert_eq!(ids, (0..set.len() as u32).collect::<Vec<_>>());
+            }
         }
 
         // The never-panics property on arbitrary bytes lives with the *safe* framing parser in each

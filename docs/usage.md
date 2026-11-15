@@ -328,6 +328,11 @@ dict_ = CompactHashIndex.load_mmap("verbs.bch")   # fingerprint table mapped zer
 # A corpus that does not fit in memory: hashed as it streams, the pairs sorted in runs beside the
 # output, the perfect hash built from them a chunk at a time -- the same file `save` writes.
 n = CompactHashIndex.build_to_file((line.rstrip() for line in open("keys.txt")), "verbs.bch")
+
+# Keys of any bytes, UTF-8 or not, wherever a str is taken: a str key is its UTF-8, so "中" and
+# "中".encode() are one key. Byte-level tokens, digests, a legacy encoding.
+tokens = CompactHashIndex([b" the", b"\xe4\xb8", b"\xff"], fingerprint_bits=32)
+tokens.id(b"\xe4\xb8")         # the first two bytes of "中" -- no str can hold them
 ```
 
 ### Choosing the fingerprint width
@@ -365,6 +370,15 @@ false-positive chance on a non-member, and it cannot map an id back to a string.
 fixed vocabulary's on-disk / mmap footprint dominates; use `PerfectHashIndex` when you need exact
 membership or `id → key`, or `StringIndex` when you need order or fuzzy/prefix.
 
+**Byte keys.** This index and `ClosedHashIndex` store no key, so they take `bytes` (in Rust `&[u8]`,
+through the `_bytes` forms: `build_bits_bytes`, `build_bits_to_file_bytes`, `id_bytes`,
+`id_unchecked_bytes`, `contains_bytes`, `ids_of_bytes`) as they take `str`.
+[`examples/byte_vocab.py`](https://github.com/ilgrad/lexindex/blob/main/examples/byte_vocab.py)
+maps a byte-level BPE vocabulary to its ranks, many of its tokens not UTF-8, and encodes with
+it. Not offered: the five indexes that store keys (the [design notes](design.md#keys-are-bytes)
+say what each would need), `Overlay`, an Arrow `binary` column in `ids_of_arrow`, the C ABI and
+the command line, which take UTF-8, and the Polars plugin, which reads `String` columns.
+
 ## `ClosedHashIndex` — the perfect hash and nothing else
 
 ```python
@@ -376,6 +390,7 @@ from lexindex import ClosedHashIndex
 vocab = ClosedHashIndex(["the", "of", "and", "to"])
 i = vocab.id("the")            # the id CompactHashIndex([...]).id_unchecked("the") gives
 ids = vocab.ids_of(["to", "of"])   # list[int]; ids_of_bytes / ids_into as on the other indexes
+vocab.id(b"\xff")              # bytes as well as str, as CompactHashIndex takes them
 vocab.save("vocab.bcl")
 vocab = ClosedHashIndex.load("vocab.bcl")   # no load_mmap: the whole blob is the perfect hash
 ```
@@ -770,6 +785,8 @@ fn main() -> Result<(), lexindex::IndexError> {
 
     let closed = ClosedHashIndex::build(["GET", "POST", "PUT"])?; // the perfect hash alone, ~0.24 B/key
     assert_eq!(closed.id("POST"), tiny.id_unchecked("POST")); // same hash, same ids; no membership
+    let tokens = ClosedHashIndex::build_bytes([&b"\xe4\xb8"[..], b"\xff"])?; // any bytes: the keyless two
+    assert_eq!(tokens.ids_of_bytes(&[b"\xff"]), [tokens.id_bytes(b"\xff")]);
 
     let words = DictIndex::build(["apple", "apricot", "banana"])?; // ordered, keys stored, ~2.62 B/key
     assert_eq!((words.id("banana"), words.key(0).as_deref()), (Some(2), Some("apple")));

@@ -10,6 +10,29 @@ are compared as UTF-8 byte strings, and "character" means a Unicode scalar value
 `subsequence`, and ordering is byte order, not any locale's. Normalise (NFC/NFKC, casefold) before
 building *and* before querying if the application needs it.
 
+**Keys that are not UTF-8 go to the two indexes that store no key.** `CompactHashIndex` and
+`ClosedHashIndex` take keys of any bytes — `build_bits_bytes` and `build_bytes`, the `_bytes`
+lookups, `bytes` in Python — since the key hash reads bytes and nothing else ever sees the key. A
+`&str` key hashes as its UTF-8, so a key built one way answers the other and the blob is the same;
+no format changed, as their loaders never read a key. The five kinds that store keys take `str`
+only, and each would need more than a signature to take bytes:
+
+- `StringIndex`. The transducer is over bytes already, but `key`, `prefix`, `range` and the
+  iterators hand out `String`, and `from_untrusted_bytes` refuses a transducer whose paths do not
+  spell UTF-8, which is what lets them. `fuzzy` and `subsequence` count characters.
+- `DictIndex` and `HashedDictIndex`. The blocks are front-coded bytes, but the character code of a
+  `BDX4` blob respells keys by character, and `key` hands out `String`.
+- `PerfectHashIndex`. The arena holds bytes, and each entry is checked to be UTF-8 before it is
+  handed out as a `&str`.
+- `DoubleArrayIndex`. A label is a character numbered through a code table; bytes would be an
+  alphabet of 256 labels, another layout rather than a flag.
+- `Overlay` keeps its additions as strings and checks them as UTF-8 on load.
+
+Each would be a blob revision — a header bit the loader reads, so that a byte-key blob is never
+read as a string one — with `_bytes` forms of every query that returns a key, and a Python `key()`
+whose return type depends on the blob. A new revision ships its reader a release before any writer
+(see [Versioning](#versioning)). None of it is built: it waits for a use that needs it.
+
 ## `StringIndex`
 
 Keys are sorted and deduplicated on build, and each key's id is its **rank in sorted order**, so ids

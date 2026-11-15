@@ -4,6 +4,27 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Byte keys on `CompactHashIndex` and `ClosedHashIndex`: keys of any bytes, UTF-8 or not** —
+  byte-level tokens, digests, keys in a legacy encoding. In Rust the `&str` forms keep their
+  bounds and each gains a `_bytes` twin: `build_bits_bytes`, `build_bits_to_file_bytes`,
+  `id_bytes`, `id_unchecked_bytes`, `contains_bytes` and `ids_of_bytes` on the first,
+  `build_bytes`, `build_to_file_bytes`, `id_bytes` and `ids_of_bytes` on the second. In Python both
+  take `bytes` wherever they take `str`. A `str` key is its UTF-8 bytes, so a key built one way
+  answers the other and the blob is byte for byte the same; no format changed. A property holds
+  both to the set of their keys over random bytes, and `examples/byte_vocab.py` maps a byte-level
+  BPE vocabulary to its ranks and encodes with it. The indexes that store keys still take `str`
+  only; the design notes say what each would need. The C ABI, the Polars plugin and the command
+  line do not offer byte keys.
+
+### Changed
+
+- **`CompactHashIndex` and `ClosedHashIndex` accept `bytes` keys in Python** where a `bytes` key
+  was a `TypeError`, as above. An `int` is still one.
+
 ## [5.0.0] — 2026-11-06
 
 ### Deprecated
