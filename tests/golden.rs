@@ -1559,6 +1559,25 @@ fn the_pinned_tiered_blob_answers_every_key_through_the_phrase_codec() {
     assert_eq!(walked, sorted, "the walk is not in key order");
 }
 
+/// The pinned labelled and character-coded blobs, read back from the blob alone. The tests that pin
+/// them build each one fresh first, which is most of their cost; this one is small enough for Miri,
+/// the only check on what the two decoders write into a key's spare capacity before they set its
+/// length.
+#[test]
+fn the_labelled_and_coded_blobs_read_back_without_a_build() {
+    for name in [
+        "golden-5.0.0-dict-labels.bdx",
+        "golden-5.0.0-dict-coded.bdx",
+    ] {
+        let idx = lexindex::DictIndex::load(data(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        for rank in (0..idx.len() as u64).step_by(if cfg!(miri) { 97 } else { 1 }) {
+            let key = idx.key(rank).unwrap_or_else(|| panic!("{name}: {rank}"));
+            assert_eq!(idx.id(&key), Some(rank), "{name}: {key:?}");
+        }
+        assert_eq!(idx.key(idx.len() as u64), None, "{name}");
+    }
+}
+
 /// `panicking-4.5.0-dict-route.bdx` is libFuzzer's, from the `parse_dict` target's daily run on
 /// 2026-09-25 against 4.5.0, and would not minimise below its 10 410 bytes: a `BDX4` blob whose
 /// restart keys run out of order. A block's restart words route a lookup to its microblock, and
