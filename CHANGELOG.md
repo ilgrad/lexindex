@@ -4,6 +4,22 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **`DictIndex` blobs without trie labels are 1.98–2.48 % smaller on text.** The phrase miner
+  charges a candidate's storage at three times its cost where it charged six, so a plain or
+  character-coded blob (`BDX3`, `BDX4`) keeps phrases it used to refuse. At a million keys and
+  block 1024: paths 9.277 → 9.093 bytes a key, URLs 7.243 → 7.065, English titles 7.178 → 7.017,
+  identifiers 5.055 → 4.931, domains 4.345 → 4.239, PyPI names 3.998 → 3.903, Russian and Chinese
+  titles −2.4 and −2.5 %; the word list, DNA, decimal ids, UUIDs and random keys keep their blob.
+  A lookup moved by −0.5…+0.8 % of its instructions (`id`) and −0.4…+0.2 % (`key_into`), and a
+  build by +1.4…+2.9 %, counted and not yet timed. The format is the same and so is every id: 5.0
+  reads the new blobs, and the golden blobs, too small for the miner, are unchanged. The labelled
+  half of `labels=True` keeps 5.0's factor, under which paths, English titles and URLs come out
+  smallest, so its labelled blobs are 5.0's byte for byte.
+
 ## [5.0.0] — 2026-11-06
 
 ### Deprecated

@@ -133,14 +133,22 @@ const GROUP: usize = 256;
 /// two — the cheapest way a shard that mostly wants its symbols can still buy a few phrases.
 const SYMBOLS: [u8; 5] = [127, 191, 223, 239, 254];
 /// How far a round's gain overstates what keeping the phrase is worth, as the factor its storage
-/// is charged at.
+/// is charged at: what a blob whose dictionary names no trie label is mined at.
 ///
 /// A round scores a span against the tokens it would replace *today*, and almost every span has a
 /// near-substitute: drop it and its bytes are covered by a shorter phrase or a symbol at little
 /// more cost, so the marginal saving is a fraction of the counted gain. Measured over the whole
-/// blob at 1 M keys, the fraction is about a sixth — at 4 the vocabulary costs more than it saves
-/// (urls 7.52 against 7.51) and at 8 the shards start giving phrases up altogether (7.71).
-const STRICT: u64 = 6;
+/// blob at 1 M keys and block 1024, 3 against the 6 of 5.0: eight text corpora 1.98–2.48 %
+/// smaller (paths 9.277 → 9.093 bytes a key, urls 7.243 → 7.065, domains 4.345 → 4.239), the
+/// word list unchanged, and no `id` or `key_into` more than 0.8 % further in instructions.
+pub(crate) const STRICT: u64 = 3;
+/// [`STRICT`] for the labelled half of a build that tries trie labels, which keeps 5.0's factor.
+/// Labels change which spans are worth a phrase: under [`STRICT`] the labelled blob comes out
+/// larger on paths, English titles and URLs (+1.73, +0.55, +0.42 %), where labels win most, and
+/// smaller on identifiers, domains and package names (−0.59, −0.40, −0.67 %), measured as
+/// [`STRICT`] is. Labelling both vocabularies and keeping the smaller blob cost the labelled build
+/// 35–40 % more instructions for those last three.
+pub(crate) const LABELLED_STRICT: u64 = 6;
 
 /// How a shard spends its byte codes.
 ///
@@ -1451,7 +1459,7 @@ pub(crate) fn packed_only(samples: &[Vec<&[u8]>], tables: &[Table]) -> bool {
 /// 58 % of the build, and [`worth`] refuses the answer. Which way that refusal goes is a question
 /// a sixteenth of the pieces answers the same way, so it is asked there first and the round over
 /// all of them is never run.
-fn scout(pairs: &[(&[&[u8]], &Table)], keys: usize, take: usize, held: usize) -> bool {
+fn scout(pairs: &[(&[&[u8]], &Table)], keys: usize, take: usize, held: usize, strict: u64) -> bool {
     let total: usize = pairs.iter().map(|(s, _)| s.len()).sum();
     let step = total.div_ceil(SCOUT_PIECES.max(1)).max(1);
     if step == 1 {
@@ -1480,7 +1488,7 @@ fn scout(pairs: &[(&[&[u8]], &Table)], keys: usize, take: usize, held: usize) ->
     let phrases: Vec<Vec<u8>> = ranked
         .iter()
         .take(take)
-        .filter(|(gain, _, s)| gain * scale > (s.len() as u64 + 3) * STRICT)
+        .filter(|(gain, _, s)| gain * scale > (s.len() as u64 + 3) * strict)
         .map(|(_, _, s)| s.to_vec())
         .collect();
     // Priced over the spread of shards the real round is priced over, not over the scout's own
@@ -1532,17 +1540,18 @@ fn worth(samples: &[(&[&[u8]], &Table)], phrases: &[Vec<u8>]) -> bool {
 /// `pool` is what the last round keeps, and it is the vocabulary: a pass that re-asked the parse
 /// which of those the shards actually pick was measured and removed, because the question it asks
 /// is the miner's own with the scale taken off. A candidate is kept when `gain * scale` clears its
-/// storage — a bar set against the whole blob — and one that earns its keep at one key in ten
-/// thousand appears zero times in a sample of the suffixes. Dropping those cost up to 55 % of the
-/// vocabulary and up to 4.9 % of the blob. Summing a thread's gains into another's is the same
-/// total as one walk of the samples, and the ranking is over distinct spans, so the threads do not
-/// move it.
+/// storage charged `strict` times over ([`STRICT`]) — a bar set against the whole blob — and one
+/// that earns its keep at one key in ten thousand appears zero times in a sample of the suffixes.
+/// Dropping those cost up to 55 % of the vocabulary and up to 4.9 % of the blob. Summing a thread's
+/// gains into another's is the same total as one walk of the samples, and the ranking is over
+/// distinct spans, so the threads do not move it.
 pub(crate) fn mine(
     samples: &[Vec<&[u8]>],
     tables: &[Table],
     keys: usize,
     pool: usize,
     threads: usize,
+    strict: u64,
 ) -> Vec<Vec<u8>> {
     // The miner reads a bounded slice of the samples: the vocabulary is the corpus's and converges
     // long before every shard is in, while the map of candidate spans is not bounded by anything
@@ -1577,7 +1586,7 @@ pub(crate) fn mine(
     let parts = pools.min(threads.max(1)).max(1);
     let per_thread = pools.div_ceil(threads.max(1)).max(1);
     let held = gain_cap();
-    if !scout(&pairs, keys, cap, held) {
+    if !scout(&pairs, keys, cap, held, strict) {
         return Vec::new();
     }
     let mut phrases: Vec<Vec<u8>> = Vec::new();
@@ -1641,7 +1650,7 @@ pub(crate) fn mine(
             // group's `u32` base — against what it saves over the whole blob rather than over the
             // sample the gain was counted on. Applied every round, not only the last, so that a
             // corpus with nothing to repeat is answered after one of them instead of five.
-            .filter(|(gain, _, s)| gain * scale > (s.len() as u64 + 3) * STRICT)
+            .filter(|(gain, _, s)| gain * scale > (s.len() as u64 + 3) * strict)
             .map(|(_, _, s)| s.to_vec())
             .collect();
         if phrases.is_empty() || (r == 0 && !worth(&pairs, &phrases)) {
@@ -1839,6 +1848,7 @@ mod tests {
             pieces.len(),
             4096,
             2,
+            STRICT,
         );
         assert!(!phrases.is_empty(), "the miner found nothing to repeat");
         assert!(

@@ -660,18 +660,20 @@ pub(super) fn rebase_micros(micros: &mut [u64], blocks: &[u64], per: usize) {
     }
 }
 
-/// The blob's phrases, mined from the samples the shard tables were trained on.
+/// The blob's phrases, mined from the samples the shard tables were trained on, at `strict`
+/// ([`phrase::STRICT`] for a blob without labels).
 pub(super) fn mine_phrases(
     samples: &[Vec<&[u8]>],
     tables: &[Table],
     n: usize,
     threads: usize,
+    strict: u64,
 ) -> Phrases {
     if n < MINE_MIN || phrase::packed_only(samples, tables) {
         return Phrases::none();
     }
     let pool = (n / KEYS_PER_PHRASE).clamp(1 << 12, 1 << 19);
-    Phrases::of(phrase::mine(samples, tables, n, pool, threads))
+    Phrases::of(phrase::mine(samples, tables, n, pool, threads, strict))
 }
 
 /// Encode a range of whole shards. `keys` must start on a shard boundary, which is what makes the

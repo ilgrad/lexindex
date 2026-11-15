@@ -1494,6 +1494,46 @@ fn a_corpus_of_repeated_spans_buys_phrases() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A blob without labels buys its phrases at `phrase::STRICT`, and the labelled half of a build
+/// that tries labels at `phrase::LABELLED_STRICT`, past which it names its labels; the streamed
+/// build writes what the sorting one does with the two vocabularies apart.
+#[test]
+fn the_plain_and_the_labelled_halves_mine_at_their_own_strictness() {
+    let keys = phrase_corpus();
+    let (block, micro) = (256, micro_for(256));
+    let threads = build_threads(keys.len(), block);
+    let pieces = build_pieces(&keys, block, micro, 0);
+    let tables = train_shards(&pieces, train_threads(threads));
+    let mine = |strict| mine_phrases(&pieces, &tables, keys.len(), train_threads(threads), strict);
+    let (plain, labelled) = (mine(phrase::STRICT), mine(phrase::LABELLED_STRICT));
+    let listed = |dict: &crate::phrase::Dict, n: usize| -> Vec<Vec<u8>> {
+        (0..n).map(|id| dict.at(id).unwrap().to_vec()).collect()
+    };
+    let (p, l) = (plain.dict.phrases(), labelled.dict.phrases());
+    assert!(
+        p > l && l > 0,
+        "{p} phrases at the plain factor, {l} at the labelled one"
+    );
+
+    let built = DictIndex::build(&keys).unwrap();
+    assert_eq!(
+        listed(&built.phrases, built.phrases.phrases()),
+        listed(&plain.dict, p)
+    );
+    let layout = DictLayout::new(block).with_labels(true);
+    let with = DictIndex::build_with(&keys, layout).unwrap();
+    assert!(with.has_labels(), "the corpus is one the labels win");
+    assert!(with.phrases.phrases() >= l);
+    assert_eq!(listed(&with.phrases, l), listed(&labelled.dict, l));
+    check(&with, &keys);
+    let dir = scratch("dictstrictness");
+    let path = dir.join("idx.bdx");
+    let feed: Vec<&str> = keys.iter().map(String::as_str).collect();
+    DictIndex::build_to_file_with(&feed, &path, layout).unwrap();
+    assert!(std::fs::read(&path).unwrap() == with.to_bytes());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A loaded index reads its phrases where its blob holds them: a copy of the section was most of
 /// what a mapped index kept on the heap.
 #[test]
@@ -1782,8 +1822,9 @@ fn a_label_dictionary_nested_without_end_is_refused_at_the_first_level() {
     let keys = label_corpus(1, 400);
     let mut view = view_of(&keys, 1);
     sort_distinct(&mut view, 1);
-    let template = DictIndex::from_sorted_labelled(&view, 16, micro_for(16))
+    let template = DictIndex::from_sorted_with_labels(&view, 16, micro_for(16))
         .unwrap()
+        .1
         .expect("the corpus's labels pay")
         .to_bytes();
     let u32_at = |b: &[u8], i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
