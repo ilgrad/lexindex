@@ -16,7 +16,7 @@ tables cited one commit while some of their cells came from another.
     uv run --no-sync python bench/tables.py --check
     uv run --no-sync python bench/tables.py --write
 
-Two kinds of table. A `compare` table is `bench/compare.py`'s: its numbers come from the artifact;
+The kinds of table. A `compare` table is `bench/compare.py`'s: its numbers come from the artifact;
 three things cannot, and are declared here rather than inferred: the display label of a row, the
 wording of a membership cell that is neither yes nor no, and whether a library answers
 common-prefix queries -- a capability `bench/compare.py` does not measure. A `frontier` table is a
@@ -25,7 +25,11 @@ research-frontier campaign's overview, with `view=hashed` its `HashedDictIndex` 
 `corpus=` one corpus's table, rendered by
 `bench/frontier/tables.py` itself, so the docs cannot drift from what the campaign printed. A
 `marisa-floor` table is MARISA at its smallest against lexindex's smallest, as files and as mapped
-loads. A `freshness` table names no artifact of its own: it is read off the page it sits on, one row
+loads. A `scoreboard` table is a frontier campaign's columns -- bytes a key, `id` under any
+contract, an exact `id` with ids by rank, the build -- a corpus a row, lexindex's best against the
+best from elsewhere and the verdict; `view=losses` is its lost rows, and `view=summary` one line a
+column counting the corpora won, level and lost, so that no count of corpora is written by hand. A
+`freshness` table names no artifact of its own: it is read off the page it sits on, one row
 a section, from the dates in the artifact names the section cites and the releases in the changelog,
 so that how old a section is cannot be claimed and then forgotten.
 """
@@ -210,6 +214,133 @@ def render_floor(artifact: dict, opts: dict[str, str]) -> str:
     return "\n".join(lines)
 
 
+def _exact_search(structure: str) -> bool:
+    """A search that answers a stranger exactly and numbers the keys by rank: not the hash sidecar,
+    which takes membership on trust or on a fingerprint, nor the perfect hash, which numbers its
+    slots."""
+    return not structure.startswith(("lexindex HashedDict", "lexindex PerfectHash"))
+
+
+# The scoreboard's columns: what each compares, the cell's field, its unit, which lexindex rows may
+# answer it, and the words for a lower and a higher value. A row from elsewhere answers them all.
+SCOREBOARD = {
+    "size": ("bytes a key", "bytes_per_key", "", lambda s: True, ("smaller", "larger")),
+    "id": ("`id`, any contract", "id_ns", " ns", lambda s: True, ("faster", "slower")),
+    "exact": ("exact `id`, ids by rank", "id_ns", " ns", _exact_search, ("faster", "slower")),
+    "build": ("build", "build_ms", " ms", lambda s: True, ("faster", "slower")),
+}
+# Within this share of the best from elsewhere, either way, a cell is level.
+LEVEL = 0.03
+TIMES, DASH = "\N{MULTIPLICATION SIGN}", "\N{EN DASH}"
+
+
+def scoreboard(artifact: dict) -> list[dict]:
+    """A cell for every column and corpus: the best row from elsewhere, lexindex's best, the ratio
+    of the two and the verdict, in the campaign's corpus order."""
+    cells = []
+    corpora = FRONTIER.corpora_of(artifact)
+    for column, (_, field, _, answers, _) in SCOREBOARD.items():
+        for corpus in corpora:
+            rows = [
+                c
+                for c in corpus["cells"]
+                if FRONTIER.measured(c) and c["structure"] not in FRONTIER.REFERENCE
+            ]
+            ours = min(
+                (
+                    c
+                    for c in rows
+                    if c["structure"].startswith("lexindex ") and answers(c["structure"])
+                ),
+                key=lambda c: c[field],
+            )
+            theirs = min(
+                (c for c in rows if not c["structure"].startswith("lexindex ")),
+                key=lambda c: c[field],
+            )
+            ratio = ours[field] / theirs[field]
+            verdict = "won" if ratio < 1 - LEVEL else "lost" if ratio > 1 + LEVEL else "level"
+            cells.append(
+                {
+                    "column": column,
+                    "corpus": corpus["corpus"],
+                    "theirs": theirs,
+                    "ours": ours,
+                    "ratio": ratio,
+                    "verdict": verdict,
+                }
+            )
+    return cells
+
+
+def _value(cell: dict, column: str) -> str:
+    _, field, unit, *_ = SCOREBOARD[column]
+    if column != "size":
+        return f"{cell[field]:.0f}{unit}"
+    # Under a hundredth of a byte a key, two figures read as an exponent: the whole blob instead.
+    if cell[field] < 0.01:
+        return f"{round(cell[field] * cell['keys']):,} B"
+    return FRONTIER.size(cell[field])
+
+
+def _ratio(ratio: float) -> str:
+    return f"{ratio:.2f}{TIMES}" if ratio >= 0.01 else f"under 0.01{TIMES}"
+
+
+def render_scoreboard(artifact: dict, opts: dict[str, str]) -> str:
+    """lexindex's best against the best from elsewhere, a column and corpus a row; `view=losses`
+    the rows lost, `view=summary` a sentence a column with the counts."""
+    cells = scoreboard(artifact)
+    if opts.get("view") == "summary":
+        return _summary(cells)
+    if opts.get("view") == "losses":
+        cells = [c for c in cells if c["verdict"] == "lost"]
+    elif "view" in opts:
+        raise ValueError(f"a scoreboard has no view `{opts['view']}`")
+    lines = [
+        "| column | corpus | best from elsewhere | lexindex's best | ratio | verdict |",
+        "|---|---|---|---|---:|---|",
+    ]
+    for c in cells:
+        column = c["column"]
+        lines.append(
+            f"| {SCOREBOARD[column][0]} | `{c['corpus']}` "
+            f"| {c['theirs']['structure']}, {_value(c['theirs'], column)} "
+            f"| {c['ours']['structure'].removeprefix('lexindex ')}, {_value(c['ours'], column)} "
+            f"| {_ratio(c['ratio'])} | {c['verdict']} |"
+        )
+    return "\n".join(lines)
+
+
+def _summary(cells: list[dict]) -> str:
+    """A sentence a column: on how many corpora lexindex's best wins, is level and loses."""
+    sentences = []
+    for column, (title, *_, (better, worse)) in SCOREBOARD.items():
+        mine = [c for c in cells if c["column"] == column]
+        parts = []
+        for verdict, word in (
+            ("won", better),
+            ("level", f"within {LEVEL * 100:.0f} %"),
+            ("lost", worse),
+        ):
+            these = [c for c in mine if c["verdict"] == verdict]
+            if not these:
+                continue
+            if len(these) == len(mine):
+                parts.append(f"{word} on all {len(these)}")
+                continue
+            names = ", ".join(f"`{c['corpus']}`" for c in these)
+            part = f"{word} on {len(these)} ({names})"
+            if verdict == "lost":
+                low, high = min(c["ratio"] for c in these), max(c["ratio"] for c in these)
+                part += (
+                    f", by {_ratio(low)}" if low == high else f", by {low:.2f}{DASH}{_ratio(high)}"
+                )
+            parts.append(part)
+        sentences.append(f"- **{title[0].upper()}{title[1:]}**: {'; '.join(parts)}.")
+    return "\n".join(sentences)
+
+
 def _as_of(day: str, releases: list[tuple[str, str]]) -> str:
     """The release dated `day`, or main past the newest one before it; `releases` is newest first.
 
@@ -247,7 +378,12 @@ def render_freshness(page: str) -> str:
     return "\n".join(lines)
 
 
-RENDERERS = {"compare": render_compare, "frontier": render_frontier, "marisa-floor": render_floor}
+RENDERERS = {
+    "compare": render_compare,
+    "frontier": render_frontier,
+    "marisa-floor": render_floor,
+    "scoreboard": render_scoreboard,
+}
 
 
 def blocks(text: str):
