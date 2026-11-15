@@ -104,6 +104,9 @@ jobs:
       # keys must reproduce it byte for byte, and every load of it answer every key. Measured
       # negative control -- writing the slots with `to_ne_bytes` fails it here: the build's own walk
       # refuses them. Without `mmap`, which the interpreter cannot map a file for; 314 s measured.
+      #
+      # `BMPA`, the perfect hash's second revision, the same way: five committed blobs a fresh build
+      # must reproduce, their rank widths and rank -> slot tables sized from the key count.
       - name: cargo miri test on a big-endian target (the byte formats)
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
@@ -116,6 +119,9 @@ jobs:
           cargo +nightly miri test --target s390x-unknown-linux-gnu --no-default-features \
             --test golden -- \
             the_double_array_blob_is_byte_identical_to_a_fresh_build_and_answers_every_key
+          cargo +nightly miri test --target s390x-unknown-linux-gnu --no-default-features \
+            --features mph --test golden -- \
+            the_revision_blobs_are_byte_identical_to_a_fresh_build_and_answer_every_key
       # The only place 32-bit code actually *runs*. `cargo check --target i686` is its own CI job,
       # but a compilation check cannot see a `u64 -> usize` truncation, and there is no 32-bit
       # runner to test on — Miri needs neither, since it interprets. It earned this on its first
@@ -144,6 +150,9 @@ jobs:
           cargo +nightly miri test --target i686-unknown-linux-gnu --no-default-features \
             --test golden -- \
             the_double_array_blob_is_byte_identical_to_a_fresh_build_and_answers_every_key
+          cargo +nightly miri test --target i686-unknown-linux-gnu --no-default-features \
+            --features mph --test golden -- \
+            the_revision_blobs_are_byte_identical_to_a_fresh_build_and_answer_every_key
 
   # The hash's own quality battery. It is `#[ignore]`d and behind `bench-mphf` because it runs for
   # tens of seconds, and until now CI only *compiled* it -- `ci.yml` runs `clippy --features

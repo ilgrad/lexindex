@@ -159,6 +159,7 @@ jobs:
           p = lexindex.PerfectHashIndex(["x", "y"])
           p.save("smoke.bmp")
           assert lexindex.PerfectHashIndex.load_mmap("smoke.bmp").key(p.id("y")) == "y"
+          assert lexindex.PerfectHashIndex.from_bytes(lexindex.PerfectHashIndex(["y", "x"], sorted_ids=True).to_bytes()).key(1) == "y"
           d = lexindex.DictIndex(["a", "ab", "b"])
           assert d.id("ab") == 1 and d.key(1) == "ab"
           d.save("smoke.bdx")
@@ -245,6 +246,7 @@ jobs:
           p = lexindex.PerfectHashIndex(["x", "y"])
           p.save("smoke.bmp")
           assert lexindex.PerfectHashIndex.load_mmap("smoke.bmp").key(p.id("y")) == "y"
+          assert lexindex.PerfectHashIndex.from_bytes(lexindex.PerfectHashIndex(["y", "x"], sorted_ids=True).to_bytes()).key(1) == "y"
           d = lexindex.DictIndex(["a", "ab", "b"])
           assert d.id("ab") == 1 and d.key(1) == "ab"
           d.save("smoke.bdx")
