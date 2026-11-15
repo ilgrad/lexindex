@@ -11,6 +11,7 @@ use crate::blob::SharedBytes;
 use crate::extsort::{RUN_BYTES, Run, Runs};
 use crate::fst_bounds;
 use crate::fst_walk::{FirstChars, Layout};
+use crate::matching::{self, MatchBoundary, PrefixWalk};
 use fst::automaton::{Automaton, Levenshtein, Str};
 use fst::{IntoStreamer, Map, MapBuilder, Streamer};
 use std::sync::OnceLock;
@@ -434,6 +435,36 @@ impl StringIndex {
                 }
             }
         }
+    }
+
+    /// The keys found in `text` by a leftmost-longest scan, as `f(start, end, id)` with the key
+    /// `&text[start..end]`: at each start the longest key wins, the scan goes on after its end,
+    /// and a start where no key begins moves one character on. The matches do not overlap and come
+    /// in text order; the empty key is never one. Under [`MatchBoundary::Word`] a match must also
+    /// begin and end beside a non-word character or an edge of the text, and the longest key that
+    /// does both wins.
+    ///
+    /// This is a prefix walk from each start, not an Aho-Corasick automaton: the worst case is the
+    /// text's length times the longest key's, reached by a text that keeps almost matching a long key.
+    ///
+    /// ```
+    /// use lexindex::{MatchBoundary, StringIndex};
+    /// let idx = StringIndex::build(["new", "new york", "york", "or"])?;
+    /// let mut found = Vec::new();
+    /// idx.for_each_match("new york or newark", MatchBoundary::Any, |s, e, id| found.push((s, e, id)));
+    /// assert_eq!(found, [(0, 8, 1), (9, 11, 2), (12, 15, 0)]);
+    /// found.clear();
+    /// idx.for_each_match("new york or newark", MatchBoundary::Word, |s, e, id| found.push((s, e, id)));
+    /// assert_eq!(found, [(0, 8, 1), (9, 11, 2)]);
+    /// # Ok::<(), lexindex::IndexError>(())
+    /// ```
+    pub fn for_each_match(
+        &self,
+        text: &str,
+        boundary: MatchBoundary,
+        f: impl FnMut(usize, usize, u64),
+    ) {
+        matching::leftmost_longest(self, text, boundary, f);
     }
 
     /// All `(key, id)` pairs with `lo ≤ key < hi`, in lexicographic order.
@@ -1036,6 +1067,13 @@ impl StringIndex {
         // SAFETY: forwarded to this function's own contract.
         let mmap = unsafe { memmap2::Mmap::map(&file)? };
         Self::from_shared_untrusted(SharedBytes::from_mmap(std::sync::Arc::new(mmap)))
+    }
+}
+
+impl PrefixWalk for StringIndex {
+    #[inline(always)]
+    fn prefixes(&self, query: &str, f: impl FnMut(usize, u64)) {
+        self.for_each_common_prefix(query, f);
     }
 }
 

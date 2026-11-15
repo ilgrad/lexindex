@@ -4,6 +4,23 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`matches()`: the keys of a lexicon found in a text, leftmost-longest and without overlaps,**
+  on `StringIndex` and `DoubleArrayIndex`. At each start the longest key wins, the scan goes on
+  after its end, and a start where no key begins moves one character on. Python's
+  `matches(text, *, word_boundary=False)` returns `(start, end, id)` in characters, as
+  `occurrences` does; Rust's `for_each_match(text, boundary, f)` reports byte offsets, and the
+  boundary is the new `#[non_exhaustive]` enum `MatchBoundary`. Under `MatchBoundary::Word`
+  (`word_boundary=True`) a match must begin and end beside a non-word character — a word character
+  is alphanumeric in Unicode, or `_` — or at an edge of the text. No case is folded. It is a walk
+  from each start, not an Aho-Corasick automaton: the worst case is the text's length times the
+  longest key's. A property holds both indexes to a naive scan under both boundaries, and the
+  double array's fuzz target asks it. `DictIndex`, the C ABI, the Polars plugin and the command
+  line do not offer it.
+
 ## [5.0.0] — 2026-11-06
 
 ### Deprecated

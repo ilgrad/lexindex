@@ -2,7 +2,7 @@
 //! robustness — `from_bytes` on arbitrary bytes (`StringIndex`, whose loader is safe) or on a
 //! corrupted self-produced blob (all three) must fail cleanly, never panic.
 
-use lexindex::{DictIndex, DoubleArrayIndex, Overlay, StringIndex};
+use lexindex::{DictIndex, DoubleArrayIndex, MatchBoundary, Overlay, StringIndex};
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -751,5 +751,72 @@ proptest! {
         texts in double_array_texts(),
     ) {
         check_double_array_agrees_with_string_index(&keys, &texts);
+    }
+}
+
+/// Word characters (`a`, `é`, `中`, `_`) and others (a space, `-`, `😀`), so that keys span words
+/// and a boundary falls inside and between them.
+const MATCH_CHARS: [char; 7] = ['a', 'é', '中', '_', ' ', '-', '😀'];
+
+/// The leftmost-longest scan written from its definition: at each start, the longest key that
+/// begins there — and, under the word boundary, has no word character on either side — then on
+/// after it, or one character on. The id is the key's rank among the distinct keys.
+fn naive_matches(keys: &[String], text: &str, boundary: MatchBoundary) -> Vec<(usize, usize, u64)> {
+    let sorted = distinct_sorted(keys.to_vec());
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < text.len() {
+        let before = text[..start].chars().next_back();
+        let longest = sorted
+            .iter()
+            .enumerate()
+            .filter(|(_, k)| !k.is_empty() && text[start..].starts_with(k.as_str()))
+            .filter(|(_, k)| {
+                boundary == MatchBoundary::Any
+                    || !word(before) && !word(text[start + k.len()..].chars().next())
+            })
+            .max_by_key(|(_, k)| k.len());
+        match longest {
+            Some((id, k)) => {
+                out.push((start, start + k.len(), id as u64));
+                start += k.len();
+            }
+            None => start += text[start..].chars().next().unwrap().len_utf8(),
+        }
+    }
+    out
+}
+
+proptest! {
+    /// `for_each_match` on both indexes that offer it against [`naive_matches`], under both
+    /// boundaries, on texts past the 256 bytes where the double array decodes into the heap too.
+    #[test]
+    fn matches_agree_with_the_naive_scan(
+        keys in prop::collection::vec(
+            prop::collection::vec(prop::sample::select(MATCH_CHARS.to_vec()), 0..5)
+                .prop_map(|cs| cs.into_iter().collect::<String>()),
+            0..24),
+        texts in prop::collection::vec(
+            prop::collection::vec(prop::sample::select(MATCH_CHARS.to_vec()), 0..40)
+                .prop_map(|cs| cs.into_iter().collect::<String>()),
+            1..6),
+    ) {
+        let si = StringIndex::build(&keys).unwrap();
+        let da = DoubleArrayIndex::build(&keys).unwrap();
+        let mut probes = texts.clone();
+        probes.push(keys.join(" "));
+        probes.push(texts.concat().repeat(8));
+        for q in &probes {
+            for boundary in [MatchBoundary::Any, MatchBoundary::Word] {
+                let want = naive_matches(&keys, q, boundary);
+                let mut got = Vec::new();
+                si.for_each_match(q, boundary, |s, e, id| got.push((s, e, id)));
+                prop_assert_eq!(&got, &want, "StringIndex, {:?} in {:?}", boundary, q);
+                got.clear();
+                da.for_each_match(q, boundary, |s, e, id| got.push((s, e, id)));
+                prop_assert_eq!(&got, &want, "DoubleArrayIndex, {:?} in {:?}", boundary, q);
+            }
+        }
     }
 }

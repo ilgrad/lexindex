@@ -711,7 +711,12 @@ stops at the first mismatch or leaf. `for_each_occurrence` decodes the text once
 stack up to 256 bytes of text — with a 0 at the end that stops every walk, then walks from each
 position: 78 instructions a position against 113 for the prefix walk restarted at each. The empty
 key has no slot, since it ends at the root; its id lives in the header, and the prefix walks report
-it first. It is never an occurrence.
+it first. It is never an occurrence. `for_each_match` decodes the text the same way and walks only
+from the starts it reaches: it keeps the last key on the walk whose end the boundary admits, and the
+next start is that key's end, or the next character when there is none. A text that keeps almost
+matching a long key walks the key's length from every character, so the worst case is the text's
+length times the longest key's. The array has no failure links, so it is not an Aho-Corasick
+automaton and does not carry that bound.
 
 **The blob, and what a load checks.** A 64-byte header — `[magic "BDA1"][n][empty][slots][table]
 [supp][max_label][payload][12 reserved bytes, zero][check]` — then the slots, the code table and the
