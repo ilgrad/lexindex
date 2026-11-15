@@ -3,6 +3,15 @@
 `lexindex-polars` is versioned separately from `lexindex`: it tracks polars' plugin ABI, which
 moves on polars' cadence and not on the library's.
 
+## [Unreleased]
+
+### Fixed
+
+- **`lexindex_polars.__version__` is the installed distribution's version.** 0.2.0 reported
+  `0.1.1`: the string was kept by hand in `__init__.py`, and the release preflight compares
+  `pyproject.toml`, `Cargo.toml` and this file but never that string. It is now read from the
+  package metadata, so there is no second copy to forget.
+
 ## [0.2.0] — 2026-11-06
 
 ### Added

@@ -6,6 +6,7 @@ from `lexindex` itself, so a disagreement is the plugin's and not a hand-written
 
 from __future__ import annotations
 
+import importlib.metadata
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -460,3 +461,7 @@ def test_a_non_string_column_names_its_type(blobs):
     # message is what carries the kind.
     with pytest.raises(pl.exceptions.ComputeError, match="expected a string column, got i64"):
         pl.DataFrame({"k": [1, 2]}).select(pl.col("k").lexindex.id(blobs["dict"]))
+
+
+def test_version_is_the_installed_distributions():
+    assert lexindex_polars.__version__ == importlib.metadata.version("lexindex-polars")
