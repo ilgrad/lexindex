@@ -13,6 +13,13 @@ moves on polars' cadence and not on the library's.
   strict: an id past `2**32 - 1` raises rather than wraps. Any other `dtype` is refused when the
   expression is built. The default stays `UInt64`.
 
+### Fixed
+
+- **`lexindex_polars.__version__` is the installed distribution's version.** 0.2.0 reported
+  `0.1.1`: the string was kept by hand in `__init__.py`, and the release preflight compares
+  `pyproject.toml`, `Cargo.toml` and this file but never that string. It is now read from the
+  package metadata, so there is no second copy to forget.
+
 ### Documentation
 
 - **Stable ids, against `pl.Categorical` and `pl.Enum`**: how a string's code is chosen in each,

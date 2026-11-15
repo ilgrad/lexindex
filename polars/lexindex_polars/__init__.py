@@ -15,6 +15,7 @@ so a rebuild under a running query never mixes two generations of ids; see ``Lex
 
 from __future__ import annotations
 
+import importlib.metadata
 import os
 from pathlib import Path
 from typing import Any
@@ -24,7 +25,7 @@ from polars.plugins import register_plugin_function
 
 __all__ = ["LexindexExpr", "__version__", "cache_info", "clear_cache"]
 
-__version__ = "0.1.1"
+__version__ = importlib.metadata.version("lexindex-polars")
 
 _LIB = Path(__file__).parent
 
