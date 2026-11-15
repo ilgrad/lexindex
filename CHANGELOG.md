@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A merged-arena build asked for the thread count once a trie level.** The answer reads the
+  process's cgroup files, 39 system calls counted on Fedora 44, so a `PerfectHashIndex` build made
+  about 39 for each byte of its longest key. It is asked only for a level wide enough to split now;
+  the blob is the same.
+
 ## [5.0.0] — 2026-11-06
 
 ### Deprecated

@@ -289,8 +289,15 @@ fn link_level(trie: &mut Trie, steps: &[u32], start: usize, end: usize) {
             *f = above.step(above.fail[*f as usize], c);
         }
     };
-    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-    if here.len() < PARALLEL_LEVEL || threads == 1 {
+    // Asked only for a level wide enough to split: the answer reads the process's cgroup files,
+    // 39 system calls counted on Fedora 44, and there are as many levels as the longest key has
+    // bytes.
+    let threads = if here.len() < PARALLEL_LEVEL {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+    };
+    if threads == 1 {
         return link(here, labels);
     }
     let chunk = here.len().div_ceil(threads);
