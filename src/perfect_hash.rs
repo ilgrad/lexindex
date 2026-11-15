@@ -1026,7 +1026,9 @@ impl PerfectHashIndex {
     /// [`build_to_file`](Self::build_to_file) with the fingerprints of
     /// [`build_with_fingerprints`](Self::build_with_fingerprints): the file
     /// `build_with_fingerprints` and [`save`](Self::save) would have written, without holding
-    /// the keys.
+    /// the keys. As for `build_to_file`, that is the same ids and, where the in-memory build keeps a
+    /// blocked arena, the same bytes; where it merges its arena, this file keeps the blocked one
+    /// and is larger.
     #[cfg(feature = "mmap")]
     pub fn build_to_file_with_fingerprints<F, I, S>(
         path: impl AsRef<std::path::Path>,
