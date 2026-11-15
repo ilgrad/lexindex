@@ -1224,6 +1224,36 @@ def test_keyless_indexes_take_bytes_where_they_take_str(ctor, tmp_path):
         idx.ids_of([b"alpha", 1])
 
 
+@pytest.mark.parametrize("ctor", [lexindex.CompactHashIndex, lexindex.ClosedHashIndex])
+@pytest.mark.parametrize(
+    ("bad", "error"), [("\ud800", UnicodeEncodeError), (1, TypeError), (None, TypeError)]
+)
+def test_keyless_indexes_refuse_a_key_as_their_batch_and_build_do(ctor, bad, error):
+    """A lone surrogate is the `UnicodeEncodeError` every other index raises for it, and an item
+    that is neither `str` nor `bytes` a `TypeError` naming both, from every single-key lookup, the
+    batch lookups and the build alike."""
+    with pytest.raises(UnicodeEncodeError):
+        lexindex.PerfectHashIndex(["a"]).id("\ud800")
+    idx = ctor(["alpha", "bravo"])
+    single = [idx.id]
+    if isinstance(idx, lexindex.CompactHashIndex):
+        single += [
+            idx.id_unchecked,
+            idx.get,
+            idx.contains,
+            idx.__getitem__,
+            idx.__contains__,
+        ]
+    for call in [*single, lambda k: idx.ids_of([k]), lambda k: idx.ids_of(["alpha", k])]:
+        with pytest.raises(error) as raised:
+            call(bad)
+        assert type(raised.value) is error
+        if error is TypeError:
+            assert "'str | bytes'" in str(raised.value)
+    with pytest.raises(error):
+        ctor(["alpha", bad])
+
+
 def test_compact_hash_index_takes_bytes_in_every_lookup_and_build(tmp_path):
     idx = lexindex.CompactHashIndex(["alpha", *_NOT_UTF8], fingerprint_bits=32)
     for key in [b"alpha", "alpha", *_NOT_UTF8]:

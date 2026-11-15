@@ -49,8 +49,8 @@ use pyo3::prelude::*;
 use pyo3::pybacked::{PyBackedBytes, PyBackedStr};
 use pyo3::sync::MutexExt;
 use pyo3::types::{
-    PyBytes, PyDict, PyIterator, PyList, PyMapping, PyMemoryView, PySlice, PyString, PyTuple,
-    PyType,
+    PyByteArray, PyBytes, PyDict, PyIterator, PyList, PyMapping, PyMemoryView, PySlice, PyString,
+    PyTuple, PyType,
 };
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -245,12 +245,30 @@ fn stream_items<'py, T: FromPyObjectOwned<'py>>(
 /// A key of the two indexes that hash keys without storing them: a `str`, hashed as its UTF-8, or
 /// `bytes`, hashed as they are — so `"中"` and `"中".encode()` are one key.
 #[cfg(feature = "mph")]
-#[derive(FromPyObject)]
 enum ByteKey {
-    #[pyo3(annotation = "str")]
     Str(PyBackedStr),
-    #[pyo3(annotation = "bytes")]
     Bytes(PyBackedBytes),
+}
+
+/// Written out, not derived: a derived enum folds every variant's failure into one `TypeError`, and
+/// a `str` with no UTF-8 form (a lone surrogate) must raise the `UnicodeEncodeError` that every other
+/// lookup raises for it.
+#[cfg(feature = "mph")]
+impl<'py> FromPyObject<'_, 'py> for ByteKey {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
+        if obj.is_instance_of::<PyString>() {
+            return Ok(Self::Str(obj.extract()?));
+        }
+        if obj.is_instance_of::<PyBytes>() || obj.is_instance_of::<PyByteArray>() {
+            return Ok(Self::Bytes(obj.extract()?));
+        }
+        Err(PyTypeError::new_err(format!(
+            "'{}' object is not an instance of 'str | bytes'",
+            obj.get_type().name()?
+        )))
+    }
 }
 
 #[cfg(feature = "mph")]
