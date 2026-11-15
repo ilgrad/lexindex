@@ -382,7 +382,10 @@ The other losses:
   its single lookup is 5 % behind PtrHash fast's, 3.6 ns against 3.4; with them off the two are level
   ([the perfect hash](#the-perfect-hash-against-ptrhash-and-phast)).
 - **The double array's build.** 0.160 s on the jieba dictionary, 3.0× darts-clone's time and 1.6×
-  cedar's ([on Chinese running text](#on-chinese-running-text-from-rust-and-from-python)).
+  cedar's ([on Chinese running text](#on-chinese-running-text-from-rust-and-from-python)). The
+  placer searches every free slot for the lowest base a row fits at, until late in a build;
+  darts-clone looks for a base only in its last 16 blocks, and cedar stops trying a block after a
+  set number of failures, and both take the first base that fits.
 
 ## The corpus set
 
