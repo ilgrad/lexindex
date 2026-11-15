@@ -190,6 +190,7 @@ interface, including batched lookups into NumPy and Arrow buffers and free-threa
 cluster` and `cluster → string ids` are both one lookup
 ([runnable](https://github.com/ilgrad/lexindex/blob/main/examples/bridge_clustering.py)):
 
+<!-- not run: an outline over the reader's own documents, embeddings and clustering -->
 ```python
 idx = PerfectHashIndex(doc_ids)                  # string id <-> dense [0, n) id
 matrix[idx.id(doc_id)] = embedding[doc_id]       # row index == lexindex id
@@ -202,6 +203,7 @@ members = [idx.key(int(r)) for r in (labels == cluster).nonzero()[0]]  # cluster
 threads, inside a lazy plan and under the streaming engine, without the GIL
 ([the plugin](https://ilgrad.github.io/lexindex/polars/)):
 
+<!-- fence setup: import lexindex as lx, polars as pl; lx.DictIndex(["a", "b"]).save("tracks.bdx"); df = pl.DataFrame({"track": ["a", "c"]}) -->
 ```python
 import lexindex_polars  # noqa: F401  -- the import registers the namespace
 

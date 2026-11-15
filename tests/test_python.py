@@ -2345,3 +2345,95 @@ def test_the_ngram_hints_example_runs_on_a_synthetic_shard():
     assert [line.split(":")[0] for line in lines[:3]] == ["n= 6", "n=10", "n=20"]
     hinted, right = (float(x) for x in re.findall(r"([\d.]+)%", lines[3]))
     assert hinted > 50 and right > 80  # the synthetic documents repeat their sentences
+
+
+# --- the documentation's Python fences ------------------------------------------------------------
+
+_ROOT = Path(__file__).resolve().parent.parent
+_NOT_RUN = re.compile(r"<!--\s*not run:\s*(.+?)\s*-->")
+_SETUP = re.compile(r"<!--\s*fence setup:\s*(.+?)\s*-->")
+_SNIPPET = re.compile(r'^--8<--\s+"([^"]+)"\s*$')
+
+
+def _doc_pages():
+    """Every page the documentation shows: the README, and each Markdown file under `docs/`."""
+    return [_ROOT / "README.md", *sorted((_ROOT / "docs").rglob("*.md"))]
+
+
+def _page_lines(path):
+    """`(file, line number, text)` for each line of the page as rendered: a `--8<--` line stands
+    for the file it names, as `pymdownx.snippets` reads it."""
+    out = []
+    for number, text in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        m = _SNIPPET.match(text)
+        if m:
+            out.extend(_page_lines(_ROOT / m.group(1)))
+        else:
+            out.append((path.relative_to(_ROOT), number, text))
+    return out
+
+
+def _python_fences(path):
+    """`(where, source, reason, setup)` for each Python fence of the page: `reason` where an HTML
+    comment on the line above says why it is not run, `setup` where one gives a line of Python that
+    stands in for what the page has the reader do first."""
+    lines = _page_lines(path)
+    fences, i = [], 0
+    while i < len(lines):
+        if lines[i][2].strip() == "```python":
+            end = next(j for j in range(i + 1, len(lines)) if lines[j][2].strip().startswith("```"))
+            above = next((t for _, _, t in reversed(lines[:i]) if t.strip()), "")
+            reason, setup = _NOT_RUN.search(above), _SETUP.search(above)
+            where = f"{lines[i][0]}:{lines[i][1]}"
+            source = "\n".join(t for _, _, t in lines[i + 1 : end])
+            fences.append((where, source, reason and reason.group(1), setup and setup.group(1)))
+            i = end
+        i += 1
+    return fences
+
+
+def _missing_module(source):
+    """The first top-level module the fence imports that is not installed, or None."""
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            names = [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            names = [node.module]
+        else:
+            continue
+        for name in names:
+            if importlib.util.find_spec(name.split(".")[0]) is None:
+                return name.split(".")[0]
+    return None
+
+
+@pytest.mark.parametrize(
+    "page",
+    [p for p in _doc_pages() if _python_fences(p)],
+    ids=lambda p: str(p.relative_to(_ROOT)),
+)
+def test_every_python_fence_of_a_page_runs(page, tmp_path, monkeypatch):
+    """A page's fences run in order in one namespace, the way a reader pastes them, in a directory
+    of their own. A fence under ``<!-- not run: why -->`` is left out, and one under
+    ``<!-- fence setup: code -->`` runs after that line; one that imports a module this
+    environment does not have skips the rest of the page, which may build on it."""
+    monkeypatch.chdir(tmp_path)
+    namespace = {"__name__": "__doc_fence__"}
+    for where, source, reason, setup in _python_fences(page):
+        if reason is not None:
+            continue
+        missing = _missing_module(source)
+        if missing is not None:
+            pytest.skip(f"{where} and the rest of the page: no module {missing!r}")
+        if setup is not None:
+            exec(compile(setup, f"{where} (setup)", "exec"), namespace)
+        exec(compile(source, where, "exec"), namespace)
+
+
+@pytest.mark.parametrize("name", ["quickstart.py", "bridge_clustering.py", "polars_ids.py"])
+def test_the_example_runs(name, tmp_path):
+    script = _ROOT / "examples" / name
+    missing = _missing_module(script.read_text(encoding="utf-8"))
+    if missing is not None:
+        pytest.skip(f"no module {missing!r}")
+    subprocess.run([sys.executable, str(script)], cwd=tmp_path, timeout=120, check=True)

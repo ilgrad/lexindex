@@ -36,6 +36,7 @@ The three structures that store their keys can hand them back **under 3.x**, thr
 release already has. `lexindex dump` is a 4.0 subcommand, so on a 3.0.0 install the loop is the
 path:
 
+<!-- not run: the 3.x API, on a 3.x install, over the reader's blob -->
 ```python
 # with lexindex 3.0.0 installed
 import lexindex
@@ -46,7 +47,7 @@ with open("keys.txt", "w", encoding="utf-8") as out:
         out.write(old.key(i) + "\n")
 ```
 
-```rust
+```ignore
 // with lexindex 3.0.0 as the dependency
 let old = lexindex::DictIndex::load("catalog.bdx")?;
 let mut out = std::io::BufWriter::new(std::fs::File::create("keys.txt")?);
@@ -62,6 +63,7 @@ pip install --upgrade lexindex      # 4.0
 lexindex build keys.txt catalog.bdx --index dict
 ```
 
+<!-- fence setup: open("keys.txt", "w", encoding="utf-8").write("apple\nbanana\ncherry\n") -->
 ```python
 import lexindex
 keys = open("keys.txt", encoding="utf-8").read().splitlines()
