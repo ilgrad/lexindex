@@ -9,6 +9,10 @@ header costs the same at any n, and a few instructions more there do not grow wi
 
 import sys
 
+# Two runs of one commit can differ: std's `HashMap` seeds its hasher per process, so the probes of
+# the double array's floors (and of the other phases that keep one) take a different number of
+# instructions each run. Counted over every phase at 2^16 and 2^17 keys: 0.049 % at most, forty
+# times under this bar.
 OVER_BASE = 0.02
 PER_DOUBLING = 0.10
 
