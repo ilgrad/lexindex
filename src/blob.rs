@@ -205,6 +205,11 @@ pub(crate) fn prefetch<T>(data: &[T], i: usize) {
 /// since `core::arch::aarch64::_prefetch` is not stable.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
+#[expect(
+    clippy::pointers_in_nomem_asm_block,
+    reason = "a prefetch is a hint that reads nothing the program can observe, which is what `nomem` \
+              states; `readonly` would also keep earlier stores from sinking past it"
+)]
 fn prfm(p: *const u8) {
     // SAFETY: `prfm` is a hint: it neither faults nor reads or writes memory the program can see,
     // whatever the address, so `nomem` holds and no pointer validity is needed.
