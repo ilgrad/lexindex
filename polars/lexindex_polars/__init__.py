@@ -68,6 +68,14 @@ def _kwargs(index: str | Path, pin: bool) -> dict[str, Any]:
     return {"path": path, "pin": generation}
 
 
+def _as(expr: pl.Expr, dtype: pl.DataType | type[pl.DataType]) -> pl.Expr:
+    """An id column in the width asked for. A strict cast, so an id past ``UInt32`` raises rather
+    than wraps; the plugin itself always answers ``UInt64``."""
+    if dtype not in (pl.UInt64, pl.UInt32):
+        raise ValueError(f"lexindex: dtype must be pl.UInt64 or pl.UInt32, not {dtype}")
+    return expr if dtype == pl.UInt64 else expr.cast(dtype)
+
+
 def _call(function_name: str) -> pl.Series:
     """One call of a plugin function that concerns the process and no column.
 
@@ -120,36 +128,56 @@ class LexindexExpr:
     def __init__(self, expr: pl.Expr) -> None:
         self._expr = expr
 
-    def id(self, index: str | Path, *, pin: bool = True) -> pl.Expr:
+    def id(
+        self,
+        index: str | Path,
+        *,
+        pin: bool = True,
+        dtype: pl.DataType | type[pl.DataType] = pl.UInt64,
+    ) -> pl.Expr:
         """Map a string column to the index's ids, null where a key is not in it.
 
         Exact on ``StringIndex``, ``DictIndex``, ``DoubleArrayIndex``, ``PerfectHashIndex`` and a
         ``HashedDictIndex`` built at zero fingerprint bits; on the fingerprint kinds a stranger
         passes at about ``2^-fingerprint_bits``. A ``ClosedHashIndex`` has no membership to check
-        and answers every key with an id.
+        and answers every key with an id. ``dtype=pl.UInt32`` gives the ids in half the bytes, and
+        raises on an id past ``2**32 - 1``.
         """
-        return register_plugin_function(
-            plugin_path=_LIB,
-            function_name="lexindex_id",
-            args=[self._expr],
-            kwargs=_kwargs(index, pin),
-            is_elementwise=True,
+        return _as(
+            register_plugin_function(
+                plugin_path=_LIB,
+                function_name="lexindex_id",
+                args=[self._expr],
+                kwargs=_kwargs(index, pin),
+                is_elementwise=True,
+            ),
+            dtype,
         )
 
-    def id_unchecked(self, index: str | Path, *, pin: bool = True) -> pl.Expr:
+    def id_unchecked(
+        self,
+        index: str | Path,
+        *,
+        pin: bool = True,
+        dtype: pl.DataType | type[pl.DataType] = pl.UInt64,
+    ) -> pl.Expr:
         """Map a string column to ids without checking membership — a closed vocabulary.
 
         A key the index does not hold gets some id below the key count rather than null, which is
         the price of skipping the compare. Available on the hash-backed kinds only
         (``CompactHashIndex``, ``ClosedHashIndex``, ``PerfectHashIndex``, ``HashedDictIndex``); on
-        the three that answer by searching, ``id`` is already exact and this raises.
+        the three that answer by searching, ``id`` is already exact and this raises. ``dtype`` is
+        ``id``'s.
         """
-        return register_plugin_function(
-            plugin_path=_LIB,
-            function_name="lexindex_id_unchecked",
-            args=[self._expr],
-            kwargs=_kwargs(index, pin),
-            is_elementwise=True,
+        return _as(
+            register_plugin_function(
+                plugin_path=_LIB,
+                function_name="lexindex_id_unchecked",
+                args=[self._expr],
+                kwargs=_kwargs(index, pin),
+                is_elementwise=True,
+            ),
+            dtype,
         )
 
     def contains(self, index: str | Path, *, pin: bool = True) -> pl.Expr:

@@ -3,6 +3,19 @@
 `lexindex-polars` is versioned separately from `lexindex`: it tracks polars' plugin ABI, which
 moves on polars' cadence and not on the library's.
 
+## [Unreleased]
+
+### Added
+
+- **`dtype=pl.UInt32` on `id` and `id_unchecked`**, for an id column of half the width. The cast is
+  strict: an id past `2**32 - 1` raises rather than wraps. Any other `dtype` is refused when the
+  expression is built. The default stays `UInt64`.
+
+### Documentation
+
+- **Stable ids, against `pl.Categorical` and `pl.Enum`**: how a string's code is chosen in each,
+  where the strings are held, and what a string outside the set gets, checked on polars 2.1.0.
+
 ## [0.2.0] — 2026-11-06
 
 ### Added

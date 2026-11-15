@@ -32,12 +32,36 @@ chunk and thread.
 
 | expression | takes | gives | on a key the index does not hold |
 |---|---|---|---|
-| `.lexindex.id(path)` | a string column | `UInt64` | `null` |
-| `.lexindex.id_unchecked(path)` | a string column | `UInt64` | some id below the key count |
+| `.lexindex.id(path)` | a string column | `UInt64`, or `UInt32` with `dtype=pl.UInt32` | `null` |
+| `.lexindex.id_unchecked(path)` | a string column | the same | some id below the key count |
 | `.lexindex.contains(path)` | a string column | `Boolean` | `false` |
 | `.lexindex.key(path)` | an integer column | `String` | `null` |
 
 `null` in, `null` out, for all four. Each also takes `pin=`; see [Reading the blob](#reading-the-blob).
+`dtype=pl.UInt32` halves the id column, and raises on an id past `2**32 - 1` rather than wrap it.
+
+## Stable ids, against `pl.Categorical` and `pl.Enum`
+
+Polars encodes strings as integers two ways of its own. A `pl.Categorical` column numbers its
+strings in the order the process first meets them, so the same strings read in another order get
+other codes. A `pl.Enum` numbers them by their place in a list the dtype itself holds, so its codes
+are the same wherever that list travels with the column. lexindex numbers them once, when the index
+is built, and keeps the list in the index file:
+
+| | `pl.Categorical` | `pl.Enum` | `.lexindex.id(path)` |
+|---|---|---|---|
+| a string's code | the order the process first met it | its place in the dtype's list | its id in the file: for `DictIndex`, `StringIndex`, `HashedDictIndex` and `DoubleArrayIndex`, its rank among the sorted keys |
+| the same code in another process | only for the same order of arrival | with the same list | with the same file |
+| where the strings are held | in the process | in the dtype, so in every schema and plan that has the column | in the file, read once a process |
+| a string not in the set | gets a new code | fails the cast, or is `null` with `strict=False` | `null`; some id from a `ClosedHashIndex` |
+| code width | `UInt32` | `UInt8`, `UInt16` from 256 categories, `UInt32` from 65 536 | `UInt64`, or `UInt32` with `dtype=` |
+| back to strings | `.cast(pl.String)` | `.cast(pl.String)` | `.lexindex.key(path)` |
+
+Checked on polars 2.1.0: `["b", "a", "c"]` as a `Categorical` codes `b` 0, `a` 1, `c` 2, and
+`["a", "b", "c"]` in a fresh process codes `a` 0. A short list known when the code is written is
+what `pl.Enum` is for. An index file is for a list too long to carry in every schema, built by one
+job and read by many, or ids that leave Polars: Parquet files written months apart, another
+process, another language reading the same file.
 
 ## What each index kind answers
 
