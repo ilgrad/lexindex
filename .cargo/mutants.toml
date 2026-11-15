@@ -1,0 +1,4 @@
+# cargo-mutants copies the tree once per job before it builds. Gitignored trees here can be far
+# larger than the source (key corpora, other checkouts with their own `target/`), and copied they
+# fill the disk before the first mutant runs.
+gitignore = true
