@@ -52,6 +52,8 @@ nav:
   - Getting started: tutorial.md
   - Usage guide: usage.md
   - Polars plugin: polars.md
+  - Coming from marisa-trie, datrie or DAWG: from-tries.md
+  - Coming from pyahocorasick or flashtext: from-aho-corasick.md
   - Upgrading to 5.0: migration-5.md
   - Upgrading to 4.0: migration-4.md
   - Design: design.md
