@@ -45,7 +45,7 @@ use pyo3::exceptions::{
     PyBufferError, PyDeprecationWarning, PyIOError, PyKeyError, PyTypeError, PyValueError,
 };
 use pyo3::prelude::*;
-use pyo3::pybacked::PyBackedStr;
+use pyo3::pybacked::{PyBackedBytes, PyBackedStr};
 use pyo3::sync::MutexExt;
 use pyo3::types::{
     PyBytes, PyDict, PyIterator, PyList, PyMapping, PyMemoryView, PySlice, PyString, PyTuple,
@@ -101,21 +101,57 @@ impl Keys<'_> {
         // A loop rather than `collect`: collecting into a `PyResult` cannot size the `Vec` first.
         let mut out = Vec::with_capacity(self.0.len());
         for key in self.0.iter_borrowed() {
-            let key = key.cast::<PyString>()?;
-            let mut len: pyo3::ffi::Py_ssize_t = 0;
-            // SAFETY: `key` is a `str`. The UTF-8 CPython returns for it belongs to it and lives as
-            // long as it does, which is as long as the tuple `self` borrows holds it, and a `str`
-            // never changes.
-            let data = unsafe { pyo3::ffi::PyUnicode_AsUTF8AndSize(key.as_ptr(), &mut len) };
-            if data.is_null() {
-                return Err(PyErr::fetch(key.py()));
-            }
-            // SAFETY: a non-null answer is `len` bytes of UTF-8 at `data`.
-            out.push(unsafe {
-                std::str::from_utf8_unchecked(std::slice::from_raw_parts(data.cast(), len as usize))
+            out.push(utf8(key.cast::<PyString>()?)?);
+        }
+        Ok(out)
+    }
+
+    /// Every key's bytes for the two indexes that store no key: a `str`'s UTF-8 borrowed from the
+    /// tuple, anything else extracted as a [`ByteKey`], which takes a reference to a `bytes` key,
+    /// and a `TypeError` for an item that is neither.
+    #[cfg(feature = "mph")]
+    fn bytes(&self) -> PyResult<Vec<KeyBytes<'_>>> {
+        let mut out = Vec::with_capacity(self.0.len());
+        for key in self.0.iter_borrowed() {
+            out.push(match key.cast::<PyString>() {
+                Ok(s) => KeyBytes::Borrowed(utf8(s)?),
+                Err(_) => KeyBytes::Held(key.extract()?),
             });
         }
         Ok(out)
+    }
+}
+
+/// A `str`'s UTF-8, borrowed for as long as whatever lends the `str` holds it.
+fn utf8<'a>(key: Borrowed<'a, '_, PyString>) -> PyResult<&'a str> {
+    let mut len: pyo3::ffi::Py_ssize_t = 0;
+    // SAFETY: `key` is a `str`, alive for `'a` (what `Borrowed<'a, ..>` promises; for a batch, its
+    // tuple holds it). The UTF-8 CPython returns for it belongs to it and lives as long as it does,
+    // and a `str` never changes.
+    let data = unsafe { pyo3::ffi::PyUnicode_AsUTF8AndSize(key.as_ptr(), &mut len) };
+    if data.is_null() {
+        return Err(PyErr::fetch(key.py()));
+    }
+    // SAFETY: a non-null answer is `len` bytes of UTF-8 at `data`.
+    Ok(unsafe {
+        std::str::from_utf8_unchecked(std::slice::from_raw_parts(data.cast(), len as usize))
+    })
+}
+
+/// One key of a batch over the two indexes that store no key: see [`Keys::bytes`].
+#[cfg(feature = "mph")]
+enum KeyBytes<'a> {
+    Borrowed(&'a str),
+    Held(ByteKey),
+}
+
+#[cfg(feature = "mph")]
+impl AsRef<[u8]> for KeyBytes<'_> {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(s) => s.as_bytes(),
+            Self::Held(k) => k.as_ref(),
+        }
     }
 }
 
@@ -131,9 +167,17 @@ impl Keys<'_> {
 /// the cell **before** acting on the result — for a build that writes a file, before the file is
 /// published, not after.
 fn stream_strs<'py>(
-    mut it: Bound<'py, PyIterator>,
+    it: Bound<'py, PyIterator>,
     err: Rc<RefCell<Option<PyErr>>>,
 ) -> impl Iterator<Item = String> + 'py {
+    stream_items(it, err)
+}
+
+/// [`stream_strs`] for any item a key can be extracted as.
+fn stream_items<'py, T: FromPyObjectOwned<'py>>(
+    mut it: Bound<'py, PyIterator>,
+    err: Rc<RefCell<Option<PyErr>>>,
+) -> impl Iterator<Item = T> + 'py {
     std::iter::from_fn(move || {
         if err.borrow().is_some() {
             return None;
@@ -143,17 +187,49 @@ fn stream_strs<'py>(
             None
         };
         match it.next()? {
-            Ok(obj) => match obj.extract::<String>() {
+            Ok(obj) => match obj.extract::<T>() {
                 Ok(s) => Some(s),
-                Err(e) => stop(e),
+                Err(e) => stop(e.into()),
             },
             Err(e) => stop(e),
         }
     })
 }
 
-/// Hash any Python iterable of `str` down to `CompactHashIndex` build pairs — 16 bytes per key,
-/// after which the string is dropped, so building from a generator over a huge corpus never
+/// A key of the two indexes that hash keys without storing them: a `str`, hashed as its UTF-8, or
+/// `bytes`, hashed as they are — so `"中"` and `"中".encode()` are one key.
+#[cfg(feature = "mph")]
+#[derive(FromPyObject)]
+enum ByteKey {
+    #[pyo3(annotation = "str")]
+    Str(PyBackedStr),
+    #[pyo3(annotation = "bytes")]
+    Bytes(PyBackedBytes),
+}
+
+#[cfg(feature = "mph")]
+impl AsRef<[u8]> for ByteKey {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Str(s) => s.as_bytes(),
+            Self::Bytes(b) => b,
+        }
+    }
+}
+
+#[cfg(feature = "mph")]
+impl ByteKey {
+    /// `KeyError(key)`, with the key as it was passed.
+    fn missing(self) -> PyErr {
+        match self {
+            Self::Str(s) => PyKeyError::new_err(s),
+            Self::Bytes(b) => PyKeyError::new_err(b),
+        }
+    }
+}
+
+/// Hash any Python iterable of `str` or `bytes` down to `CompactHashIndex` build pairs — 16 bytes
+/// per key, after which the key is dropped, so building from a generator over a huge corpus never
 /// materialises the strings on this side either (the other indexes must keep them: they store
 /// keys). The hashing itself runs a chunk at a time with the GIL **released**, so other Python
 /// threads keep running through what is otherwise a long CPU-bound stretch; only pulling the next
@@ -163,7 +239,7 @@ fn collect_pairs(items: &Bound<'_, PyAny>) -> PyResult<Vec<(u64, u64)>> {
     const CHUNK: usize = 4096;
     let py = items.py();
     let mut out = Vec::with_capacity(items.len().unwrap_or(0));
-    let mut chunk: Vec<PyBackedStr> = Vec::with_capacity(CHUNK);
+    let mut chunk: Vec<ByteKey> = Vec::with_capacity(CHUNK);
     let mut it = items.try_iter()?;
     loop {
         chunk.clear();
@@ -173,7 +249,13 @@ fn collect_pairs(items: &Bound<'_, PyAny>) -> PyResult<Vec<(u64, u64)>> {
         if chunk.is_empty() {
             return Ok(out);
         }
-        py.detach(|| out.extend(chunk.iter().map(|s| crate::hash::hash_pair(s))));
+        py.detach(|| {
+            out.extend(
+                chunk
+                    .iter()
+                    .map(|k| crate::hash::hash_pair_bytes(k.as_ref())),
+            )
+        });
     }
 }
 
@@ -360,6 +442,10 @@ impl PyStringIndex {
     ///
     /// Native endianness — unlike the blobs, which are little-endian everywhere — because the
     /// buffer is meant for `np.frombuffer` on the machine that produced it, not for the wire.
+    ///
+    /// The ``bytes`` in the name is the output format, not the keys': keys here are ``str``.
+    /// ``bytes`` keys are taken by every lookup of ``CompactHashIndex`` and ``ClosedHashIndex``,
+    /// this method of theirs included.
     fn ids_of_bytes<'py>(&self, py: Python<'py>, keys: Keys<'_>) -> PyResult<Bound<'py, PyBytes>> {
         let keys = keys.strs()?;
         let packed = py.detach(|| {
@@ -1020,6 +1106,10 @@ impl PyPerfectHashIndex {
     ///
     /// Native endianness — unlike the blobs, which are little-endian everywhere — because the
     /// buffer is meant for `np.frombuffer` on the machine that produced it, not for the wire.
+    ///
+    /// The ``bytes`` in the name is the output format, not the keys': keys here are ``str``.
+    /// ``bytes`` keys are taken by every lookup of ``CompactHashIndex`` and ``ClosedHashIndex``,
+    /// this method of theirs included.
     fn ids_of_bytes<'py>(&self, py: Python<'py>, keys: Keys<'_>) -> PyResult<Bound<'py, PyBytes>> {
         let keys = keys.strs()?;
         if self.inner.len() > u32::MAX as usize {
@@ -1282,6 +1372,9 @@ impl PyPerfectHashIndex {
 /// Fingerprint minimal-perfect-hash dictionary: the smallest `string -> dense id` map that can
 /// reject a non-member. Membership is
 /// probabilistic (false-positive rate `2 ** -fingerprint_bits`) and there is no reverse `id -> key`.
+/// A key is a `str` or `bytes` wherever one is taken: `bytes` are hashed as they are, UTF-8 or not
+/// (byte-level tokens, digests), and a `str` as its UTF-8, so `"中"` and `"中".encode()` are one
+/// key.
 #[cfg(feature = "mph")]
 #[pyclass(name = "CompactHashIndex", module = "lexindex._core", frozen)]
 pub struct PyCompactHashIndex {
@@ -1337,7 +1430,7 @@ impl PyCompactHashIndex {
         // The check runs once the input has ended and again inside the atomic write, so an
         // iterable that raises halfway aborts the build with `path` untouched.
         let written = CompactHashIndex::build_to_file_checked(
-            stream_strs(items.try_iter()?, Rc::clone(&err)),
+            stream_items::<ByteKey>(items.try_iter()?, Rc::clone(&err)),
             &path,
             bits,
             move || {
@@ -1379,19 +1472,19 @@ impl PyCompactHashIndex {
         self.inner.is_empty()
     }
 
-    fn __contains__(&self, key: &str) -> bool {
-        self.inner.contains(key)
+    fn __contains__(&self, key: ByteKey) -> bool {
+        self.inner.contains_bytes(key.as_ref())
     }
 
     /// Dense id of `key` (membership checked against the fingerprint), or `None`.
-    fn id(&self, key: &str) -> Option<u32> {
-        self.inner.id(key)
+    fn id(&self, key: ByteKey) -> Option<u32> {
+        self.inner.id_bytes(key.as_ref())
     }
 
     /// Dense id of `key` **without** the fingerprint check — `key` must be a member, or the result is
     /// an arbitrary valid slot. Fastest lookup for a fixed vocabulary.
-    fn id_unchecked(&self, key: &str) -> u32 {
-        self.inner.id_unchecked(key)
+    fn id_unchecked(&self, key: ByteKey) -> u32 {
+        self.inner.id_unchecked_bytes(key.as_ref())
     }
 
     /// Dense id of `key`, raising `KeyError` if it is absent — the dict spelling of
@@ -1401,10 +1494,10 @@ impl PyCompactHashIndex {
     /// There is no `__setitem__`, no `keys` / `values` / `items` and no `Mapping` registration:
     /// this is an immutable `str -> int` lookup, and pretending to be a mapping would promise
     /// iteration semantics it does not have.
-    fn __getitem__(&self, key: &str) -> PyResult<u32> {
+    fn __getitem__(&self, key: ByteKey) -> PyResult<u32> {
         self.inner
-            .id(key)
-            .ok_or_else(|| PyKeyError::new_err(key.to_string()))
+            .id_bytes(key.as_ref())
+            .ok_or_else(|| key.missing())
     }
 
     /// Dense id of `key`, or `default` (`None` unless given) — `idx.get("apple", -1)`.
@@ -1412,24 +1505,24 @@ impl PyCompactHashIndex {
     fn get<'py>(
         &self,
         py: Python<'py>,
-        key: &str,
+        key: ByteKey,
         default: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        match self.inner.id(key) {
+        match self.inner.id_bytes(key.as_ref()) {
             Some(id) => Ok(id.into_pyobject(py)?.into_any()),
             None => Ok(default.unwrap_or_else(|| py.None().into_bound(py))),
         }
     }
 
     /// Whether `key` is present (subject to the false-positive rate).
-    fn contains(&self, key: &str) -> bool {
-        self.inner.contains(key)
+    fn contains(&self, key: ByteKey) -> bool {
+        self.inner.contains_bytes(key.as_ref())
     }
 
     /// Batched `id`: one call for many keys, aligned with `keys` (`None` where absent).
     fn ids_of(&self, py: Python<'_>, keys: Keys<'_>) -> PyResult<Vec<Option<u32>>> {
-        let keys = keys.strs()?;
-        Ok(py.detach(|| self.inner.ids_of(&keys)))
+        let keys = keys.bytes()?;
+        Ok(py.detach(|| self.inner.ids_of_bytes(&keys)))
     }
 
     /// Batched `id` packed into a `bytes` buffer instead of a list, for callers who hand the result
@@ -1441,8 +1534,11 @@ impl PyCompactHashIndex {
     ///
     /// Native endianness — unlike the blobs, which are little-endian everywhere — because the
     /// buffer is meant for `np.frombuffer` on the machine that produced it, not for the wire.
+    ///
+    /// The ``bytes`` in the name is the output format, not the keys': keys are ``str`` or
+    /// ``bytes``, as every lookup of this index and of ``ClosedHashIndex`` takes them.
     fn ids_of_bytes<'py>(&self, py: Python<'py>, keys: Keys<'_>) -> PyResult<Bound<'py, PyBytes>> {
-        let keys = keys.strs()?;
+        let keys = keys.bytes()?;
         if self.inner.len() > u32::MAX as usize {
             return Err(PyValueError::new_err(
                 "index holds more than u32::MAX keys, so MISSING_ID is a real id here; use ids_of",
@@ -1450,7 +1546,7 @@ impl PyCompactHashIndex {
         }
         let packed = py.detach(|| {
             let mut out = Vec::with_capacity(keys.len() * 4);
-            for id in self.inner.ids_of(&keys) {
+            for id in self.inner.ids_of_bytes(&keys) {
                 out.extend_from_slice(&id.unwrap_or(u32::MAX).to_ne_bytes());
             }
             out
@@ -1506,7 +1602,7 @@ impl PyCompactHashIndex {
     /// A read-only, strided or mistyped buffer is a `BufferError` (a `uint64` array handed to this
     /// index is refused rather than half-filled); one shorter than `keys` is a `ValueError`.
     fn ids_into(&self, py: Python<'_>, keys: Keys<'_>, out: &Bound<'_, PyAny>) -> PyResult<()> {
-        let keys = keys.strs()?;
+        let keys = keys.bytes()?;
         if keys.is_empty() {
             return writable_buffer(out);
         }
@@ -1518,7 +1614,7 @@ impl PyCompactHashIndex {
         let sink = id_sink::<u32>(out, keys.len())?;
         let ids: Vec<u32> = py.detach(|| {
             self.inner
-                .ids_of(&keys)
+                .ids_of_bytes(&keys)
                 .into_iter()
                 .map(|id| id.unwrap_or(u32::MAX))
                 .collect()
@@ -1646,7 +1742,8 @@ impl PyCompactHashIndex {
 
 /// Minimal perfect hash and nothing else: `string -> dense id` for a vocabulary known to be closed.
 /// `id` never says "absent" -- a member's id, or some id in `[0, n)` for any other string -- and the
-/// index is the perfect hash alone, about 0.24 bytes per key.
+/// index is the perfect hash alone, about 0.24 bytes per key. A key is a `str` or `bytes` wherever
+/// one is taken, as in `CompactHashIndex`.
 #[cfg(feature = "mph")]
 #[pyclass(name = "ClosedHashIndex", module = "lexindex._core", frozen)]
 pub struct PyClosedHashIndex {
@@ -1690,24 +1787,27 @@ impl PyClosedHashIndex {
     /// empty index. Nothing stored can tell the two apart, so nothing tries: every query must be
     /// a member by construction. There is no `__contains__` and no `__getitem__` -- a membership
     /// test this index cannot make would be a lie in the dict spelling.
-    fn id(&self, key: &str) -> u32 {
-        self.inner.id(key)
+    fn id(&self, key: ByteKey) -> u32 {
+        self.inner.id_bytes(key.as_ref())
     }
 
     /// Batched `id`: one call for many keys, aligned with `keys`.
     fn ids_of(&self, py: Python<'_>, keys: Keys<'_>) -> PyResult<Vec<u32>> {
-        let keys = keys.strs()?;
-        Ok(py.detach(|| self.inner.ids_of(&keys)))
+        let keys = keys.bytes()?;
+        Ok(py.detach(|| self.inner.ids_of_bytes(&keys)))
     }
 
     /// Batched `id` packed into a `bytes` buffer instead of a list: one 4-byte native-endian item
     /// per key, aligned with `keys`, for `np.frombuffer(buf, dtype=index.ID_DTYPE)`. No item stands
     /// for an absent key, because this index never reports one.
+    ///
+    /// The ``bytes`` in the name is the output format, not the keys': keys are ``str`` or
+    /// ``bytes``, as every lookup of this index and of ``CompactHashIndex`` takes them.
     fn ids_of_bytes<'py>(&self, py: Python<'py>, keys: Keys<'_>) -> PyResult<Bound<'py, PyBytes>> {
-        let keys = keys.strs()?;
+        let keys = keys.bytes()?;
         let packed = py.detach(|| {
             let mut out = Vec::with_capacity(keys.len() * 4);
-            for id in self.inner.ids_of(&keys) {
+            for id in self.inner.ids_of_bytes(&keys) {
                 out.extend_from_slice(&id.to_ne_bytes());
             }
             out
@@ -1754,12 +1854,12 @@ impl PyClosedHashIndex {
     /// written and the rest left as they were. A read-only, strided or mistyped buffer is a
     /// `BufferError`; one shorter than `keys` is a `ValueError`.
     fn ids_into(&self, py: Python<'_>, keys: Keys<'_>, out: &Bound<'_, PyAny>) -> PyResult<()> {
-        let keys = keys.strs()?;
+        let keys = keys.bytes()?;
         if keys.is_empty() {
             return writable_buffer(out);
         }
         let sink = id_sink::<u32>(out, keys.len())?;
-        let ids = py.detach(|| self.inner.ids_of(&keys));
+        let ids = py.detach(|| self.inner.ids_of_bytes(&keys));
         write_ids(&sink, &ids)
     }
 
@@ -2136,6 +2236,10 @@ impl PyDictIndex {
     /// Batched `id` packed into a `bytes` buffer instead of a list: one 8-byte native-endian item
     /// per key, aligned with `keys`, `MISSING_ID` where a key is absent, for
     /// `np.frombuffer(buf, dtype=index.ID_DTYPE)`.
+    ///
+    /// The ``bytes`` in the name is the output format, not the keys': keys here are ``str``.
+    /// ``bytes`` keys are taken by every lookup of ``CompactHashIndex`` and ``ClosedHashIndex``,
+    /// this method of theirs included.
     fn ids_of_bytes<'py>(&self, py: Python<'py>, keys: Keys<'_>) -> PyResult<Bound<'py, PyBytes>> {
         let keys = keys.strs()?;
         let packed = py.detach(|| {
@@ -2482,6 +2586,10 @@ impl PyHashedDictIndex {
     /// Batched `id` packed into a `bytes` buffer instead of a list: one 8-byte native-endian item
     /// per key, aligned with `keys`, `MISSING_ID` where a key is absent, for
     /// `np.frombuffer(buf, dtype=index.ID_DTYPE)`.
+    ///
+    /// The ``bytes`` in the name is the output format, not the keys': keys here are ``str``.
+    /// ``bytes`` keys are taken by every lookup of ``CompactHashIndex`` and ``ClosedHashIndex``,
+    /// this method of theirs included.
     fn ids_of_bytes<'py>(&self, py: Python<'py>, keys: Keys<'_>) -> PyResult<Bound<'py, PyBytes>> {
         let keys = keys.strs()?;
         let packed = py.detach(|| {

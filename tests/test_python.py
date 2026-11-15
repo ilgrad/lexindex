@@ -1032,8 +1032,6 @@ def test_query_limit_truncates_and_matches_unlimited():
     [
         lexindex.StringIndex,
         lexindex.PerfectHashIndex,
-        lexindex.CompactHashIndex,
-        lexindex.ClosedHashIndex,
         lexindex.DictIndex,
         lexindex.DoubleArrayIndex,
     ],
@@ -1042,7 +1040,8 @@ def test_bulk_arguments_reject_non_strings(ctor):
     """Keys are read as borrowed views of the Python `str` rather than copied into `String`.
 
     That is a different extractor, so pin the type contract it must keep: `str` only, and a clear
-    `TypeError` — never a silent coercion of `bytes` or an integer.
+    `TypeError` — never a silent coercion of `bytes` or an integer. The two indexes that store no
+    keys take `bytes` as well, below.
     """
     idx = ctor(["delta", "alpha", "charlie", "bravo"])
     with pytest.raises(TypeError):
@@ -1051,6 +1050,70 @@ def test_bulk_arguments_reject_non_strings(ctor):
         ctor([b"alpha"])
     with pytest.raises(TypeError):
         idx.ids_of([b"alpha"])
+
+
+# Not UTF-8: a lone continuation byte, the first two bytes of "中", and 0xFF.
+_NOT_UTF8 = [b"\x80", "中".encode()[:2], b"\xff", b"\xff\xfe"]
+
+
+@pytest.mark.parametrize("ctor", [lexindex.CompactHashIndex, lexindex.ClosedHashIndex])
+def test_keyless_indexes_take_bytes_where_they_take_str(ctor, tmp_path):
+    """A `str` key is its UTF-8 bytes: one blob, one id, whichever way a key is passed; `bytes`
+    that are not UTF-8 are keys like any other; an integer is still a `TypeError`."""
+    words = ["delta", "alpha", "中文", "naïve", ""]
+    encoded = [w.encode() for w in words]
+    assert (
+        ctor(words).to_bytes()
+        == ctor(encoded).to_bytes()
+        == ctor([*words[:2], *encoded[2:]]).to_bytes()
+    )
+    idx = ctor([*words, *_NOT_UTF8])
+    assert idx.ids_of(words) == idx.ids_of(encoded) == [idx.id(w.encode()) for w in words]
+    ids = idx.ids_of([*encoded, *_NOT_UTF8])
+    assert sorted(ids) == list(range(len(idx))) == list(range(len(words) + len(_NOT_UTF8)))
+    assert all(idx.id(k) == i for k, i in zip([*words, *_NOT_UTF8], ids, strict=True))
+    packed = array.array("I")
+    packed.frombytes(idx.ids_of_bytes(_NOT_UTF8))
+    out = array.array("I", bytes(4 * len(_NOT_UTF8)))
+    idx.ids_into(_NOT_UTF8, out)
+    assert packed.tolist() == out.tolist() == ids[len(words) :]
+    with pytest.raises(TypeError):
+        ctor([1, 2])
+    with pytest.raises(TypeError):
+        idx.id(1)
+    with pytest.raises(TypeError):
+        idx.ids_of([b"alpha", 1])
+
+
+def test_compact_hash_index_takes_bytes_in_every_lookup_and_build(tmp_path):
+    idx = lexindex.CompactHashIndex(["alpha", *_NOT_UTF8], fingerprint_bits=32)
+    for key in [b"alpha", "alpha", *_NOT_UTF8]:
+        assert key in idx and idx.contains(key)
+        assert idx[key] == idx.get(key) == idx.id(key) == idx.id_unchecked(key)
+    assert b"beta" not in idx and idx.get(b"beta", -1) == -1
+    with pytest.raises(KeyError) as missing:
+        idx[b"\xfe"]
+    assert missing.value.args == (b"\xfe",)
+    path = tmp_path / "bytes.bch"
+    n = lexindex.CompactHashIndex.build_to_file(
+        (k for k in [b"alpha", *_NOT_UTF8]), path, fingerprint_bits=32
+    )
+    assert n == 5 and path.read_bytes() == idx.to_bytes()
+
+
+def test_the_byte_vocab_example_encodes_as_a_dict_does():
+    script = Path(__file__).resolve().parent.parent / "examples" / "byte_vocab.py"
+    run = subprocess.run(
+        [sys.executable, str(script), "--words", "600", "--merges", "120"],
+        capture_output=True,
+        encoding="utf-8",
+        timeout=120,
+        check=True,
+    )
+    vocab, encoded, _ = run.stdout.splitlines()
+    tokens, not_utf8 = (int(x) for x in re.findall(r"(\d+) tokens, (\d+) of them", vocab)[0])
+    assert tokens > 256 and not_utf8 > 0
+    assert encoded.endswith("the same as the dict: True")
 
 
 def test_multibyte_keys_survive_the_borrowed_path():
@@ -1152,7 +1215,8 @@ def _batches(idx):
 def test_batch_lookups_take_any_sequence_of_str_and_refuse_the_rest(ctor):
     """A tuple, a list, a list subclass read through its own iterator and any other sequence
     answer as the list does, over keys made for the call and keys outside ASCII; a `str`, an
-    iterator, a non-sequence, an item that is not a `str` and a lone surrogate are refused."""
+    iterator, a non-sequence, an item that is not a `str` (nor `bytes`, on the two indexes that
+    store no key) and a lone surrogate are refused."""
     words = ["alpha", "bravo", "café", "delta", "日本語"]
     idx = ctor(words)
     probes = ["日本語", "alpha", "café", "delta"]
@@ -1182,7 +1246,12 @@ def test_batch_lookups_take_any_sequence_of_str_and_refuse_the_rest(ctor):
         assert call(Seq(probes)) == first
         assert call(Backwards(reversed(probes))) == first
         assert call([]) == call(())
-        for bad in ["alpha", 5, iter(probes), {"alpha": 0}, range(3), ["alpha", None], [b"alpha"]]:
+        bad_keys = ["alpha", 5, iter(probes), {"alpha": 0}, range(3), ["alpha", None]]
+        if isinstance(idx, lexindex.CompactHashIndex | lexindex.ClosedHashIndex):
+            assert call([b"alpha", "alpha"]) == call(["alpha", b"alpha"]) == call(["alpha"] * 2)
+        else:
+            bad_keys.append([b"alpha"])
+        for bad in bad_keys:
             with pytest.raises(TypeError):
                 call(bad)
         with pytest.raises(UnicodeEncodeError):
