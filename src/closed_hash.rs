@@ -13,7 +13,8 @@
 //! — and for [`CompactHashIndex`](crate::CompactHashIndex) the moment a stranger can ask.
 
 use crate::IndexError;
-use crate::hash::{hash_key_bytes, hash_pair, hash_pair_bytes};
+use crate::compact_hash::Utf8;
+use crate::hash::{hash_key_bytes, hash_pair_bytes};
 use crate::mphf::Mphf;
 
 /// `[magic 4][n u64][mph_len u64][side_len u32][payload u64][check u32]`
@@ -68,11 +69,7 @@ impl ClosedHashIndex {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let pairs = items
-            .into_iter()
-            .map(|s| hash_pair(s.as_ref()))
-            .collect::<Vec<_>>();
-        Self::build_from_pairs(pairs)
+        Self::build_bytes(items.into_iter().map(Utf8))
     }
 
     /// [`build`](Self::build) over keys of any bytes, UTF-8 or not: byte-level tokens, digests,
@@ -191,12 +188,7 @@ impl ClosedHashIndex {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        Self::build_to_file_with(
-            items.into_iter().map(|s| hash_pair(s.as_ref())),
-            path.as_ref(),
-            || Ok(()),
-            crate::compact_hash::Budget::DEFAULT,
-        )
+        Self::build_to_file_bytes(items.into_iter().map(Utf8), path)
     }
 
     /// [`build_to_file`](Self::build_to_file) over keys of any bytes, as
@@ -673,6 +665,7 @@ impl ClosedHashIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hash::hash_pair;
 
     /// The safe loader must never panic on arbitrary bytes — only `Ok`/`Err`.
     #[test]

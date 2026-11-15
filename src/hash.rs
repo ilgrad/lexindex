@@ -231,17 +231,11 @@ pub fn hash_key_bytes(b: &[u8]) -> u64 {
 /// at once — ~`2^-127` a pair of independent keys of any length, ~`2^-124` for keys that differ in one
 /// half of a round, not the `2^-(64+b)` a truncated side match would allow.
 #[inline]
-pub(crate) fn fingerprint_full(s: &str) -> u64 {
-    fingerprint_full_bytes(s.as_bytes())
-}
-
-/// [`fingerprint_full`] over the key's bytes: what a lookup reading an Arrow buffer holds.
-#[inline]
 pub(crate) fn fingerprint_full_bytes(b: &[u8]) -> u64 {
     hash_pair_bytes(b).1
 }
 
-/// `(hash_key, fingerprint_full)`: the fingerprint is one more merge of the hash's own state, so it
+/// `(hash_key, fingerprint_full_bytes)`: the fingerprint is one more merge of the hash's own state, so it
 /// costs a multiply and a few additions over the hash, not a second pass over the key. The pair is
 /// a 128-bit function of the 128-bit state, on every path: two keys that agree on both hashes agree
 /// on the state, or merged alike from two states, at `2^-128` a pair. The module's notes give the
@@ -331,7 +325,7 @@ const ONE_HALF_PAIRS: [(&str, &str); 2] = [
 
 #[cfg(test)]
 mod golden {
-    use super::{fingerprint_full, hash_key};
+    use super::{fingerprint_full_bytes, hash_key};
 
     #[test]
     fn the_pinned_collision_pair_still_collides() {
@@ -340,7 +334,10 @@ mod golden {
         assert_eq!(hash_key(a), hash_key(b));
         assert_eq!(hash_key(a), 0xed29_8489_4a3b_1962);
         // The pair collides in the slot hash only — the independent fingerprint tells them apart.
-        assert_ne!(fingerprint_full(a), fingerprint_full(b));
+        assert_ne!(
+            fingerprint_full_bytes(a.as_bytes()),
+            fingerprint_full_bytes(b.as_bytes())
+        );
     }
 
     /// Equal in both hashes under every hash 4.0 to 4.x computed, where up to 16 bytes both were
@@ -601,7 +598,7 @@ mod golden {
     #[test]
     fn fingerprint_is_stable() {
         pinned(
-            fingerprint_full,
+            |s| fingerprint_full_bytes(s.as_bytes()),
             &[
                 ("", 0xf120_6051_e4ea_c778),
                 ("GET", 0x8a24_de41_4b8b_45fa),
@@ -630,7 +627,7 @@ mod golden {
         for s in &cases {
             assert_eq!(
                 super::hash_pair(s),
-                (hash_key(s), fingerprint_full(s)),
+                (hash_key(s), fingerprint_full_bytes(s.as_bytes())),
                 "{s:?}"
             );
         }

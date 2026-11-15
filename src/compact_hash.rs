@@ -13,9 +13,7 @@
 
 use crate::IndexError;
 use crate::blob::SharedBytes;
-use crate::hash::{
-    fingerprint_full, fingerprint_full_bytes, hash_key, hash_key_bytes, hash_pair, hash_pair_bytes,
-};
+use crate::hash::{fingerprint_full_bytes, hash_key_bytes, hash_pair_bytes};
 use crate::mphf::Mphf;
 use crate::pages::Pages;
 
@@ -906,6 +904,18 @@ pub struct CompactHashIndex {
     side: Vec<(u64, u64, u32)>,
 }
 
+/// A `&str`-like key read as its UTF-8, which is all a key is to the hash: the `&str` builds of
+/// this index and of [`ClosedHashIndex`](crate::ClosedHashIndex) hand their keys to the `_bytes`
+/// builds through it, so each build has one body.
+pub(crate) struct Utf8<S>(pub(crate) S);
+
+impl<S: AsRef<str>> AsRef<[u8]> for Utf8<S> {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_ref().as_bytes()
+    }
+}
+
 impl CompactHashIndex {
     /// The perfect hash's bytes, which a mapped load copies out of the file rather than borrows.
     pub(crate) fn mphf_len(&self) -> usize {
@@ -961,11 +971,7 @@ impl CompactHashIndex {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        // Rejected before a single item is pulled: the iterator may be huge, or endless, and
-        // consuming it only to report a bad width would be a hang the caller cannot see into.
-        check_fingerprint_bits(fingerprint_bits)?;
-        let pairs = items.into_iter().map(|k| hash_pair(k.as_ref())).collect();
-        Self::build_from_pairs(pairs, fingerprint_bits)
+        Self::build_bits_bytes(items.into_iter().map(Utf8), fingerprint_bits)
     }
 
     /// [`build_bits`](Self::build_bits) over keys of any bytes, UTF-8 or not: byte-level tokens,
@@ -995,6 +1001,8 @@ impl CompactHashIndex {
         I: IntoIterator<Item = B>,
         B: AsRef<[u8]>,
     {
+        // Rejected before a single item is pulled: the iterator may be huge, or endless, and
+        // consuming it only to report a bad width would be a hang the caller cannot see into.
         check_fingerprint_bits(fingerprint_bits)?;
         let pairs = items
             .into_iter()
@@ -1004,7 +1012,7 @@ impl CompactHashIndex {
     }
 
     /// [`build_bits`](Self::build_bits) after the hashing pass: `pairs` holds
-    /// `(hash_key, fingerprint_full)` per key, in any order. Split out so the Python binding can
+    /// `(hash_key, fingerprint_full_bytes)` per key, in any order. Split out so the Python binding can
     /// hash items one at a time while it still holds the GIL and hand over only the 16-byte pairs.
     pub(crate) fn build_from_pairs(
         mut pairs: Vec<(u64, u64)>,
@@ -1138,13 +1146,7 @@ impl CompactHashIndex {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        Self::build_to_file_with(
-            items.into_iter().map(|s| hash_pair(s.as_ref())),
-            path.as_ref(),
-            fingerprint_bits,
-            || Ok(()),
-            Budget::DEFAULT,
-        )
+        Self::build_bits_to_file_bytes(items.into_iter().map(Utf8), path, fingerprint_bits)
     }
 
     /// [`build_bits_to_file`](Self::build_bits_to_file) over keys of any bytes, as
@@ -1502,17 +1504,13 @@ impl CompactHashIndex {
     /// every other index skips that with one predictable branch.
     #[inline]
     pub fn id_unchecked(&self, key: &str) -> u32 {
-        let h = hash_key(key);
-        if !self.side.is_empty() {
-            if let Some(id) = self.side_lookup(h, fingerprint_full(key)) {
-                return id;
-            }
-        }
-        self.slot_for(h).unwrap_or(0) as u32
+        self.id_unchecked_bytes(key.as_bytes())
     }
 
     /// [`id_unchecked`](Self::id_unchecked) for a key of any bytes, UTF-8 or not.
-    #[inline]
+    // `always`, as on `id_bytes`: once `id_unchecked` calls it too, a plain `#[inline]` lets LLVM
+    // outline it in a crate that uses both forms, 98.8 instructions a lookup against 87.9 inlined.
+    #[inline(always)]
     pub fn id_unchecked_bytes(&self, key: &[u8]) -> u32 {
         let h = hash_key_bytes(key);
         if !self.side.is_empty() {
@@ -1605,7 +1603,7 @@ impl CompactHashIndex {
 
     /// Whether `key` is present (subject to the fingerprint false-positive rate).
     pub fn contains(&self, key: &str) -> bool {
-        self.id(key).is_some()
+        self.contains_bytes(key.as_bytes())
     }
 
     /// [`contains`](Self::contains) for a key of any bytes, UTF-8 or not.
@@ -2081,6 +2079,7 @@ pub(crate) fn write_fp(fps: &mut [u8], slot: usize, bits: u32, fp: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hash::hash_pair;
 
     /// Shorthand: the loader is safe now, and every blob below is either produced by this crate
     /// or a deliberate corruption of one.
