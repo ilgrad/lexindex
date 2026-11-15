@@ -2424,17 +2424,19 @@ def test_perfect_hash_fingerprints(tmp_path):
 class _Utf8Column:
     """What ``ids_of_arrow`` reads off a pyarrow string array, without pyarrow: ``type``,
     ``offset``, ``null_count``, ``buffers()`` and ``len``. ``lead`` elements sit before ``offset``
-    as they do in a sliced array; ``nulls`` are positions within the visible keys."""
+    as they do in a sliced array; ``nulls`` are positions within the visible keys. ``binary``
+    names the column a binary one, laid out alike, whose keys may be ``bytes``."""
 
-    def __init__(self, keys, *, nulls=(), large=False, lead=0):
+    def __init__(self, keys, *, nulls=(), large=False, lead=0, binary=False):
         full = ["padding"] * lead + list(keys)
-        self.type = "large_string" if large else "string"
+        kind = "binary" if binary else "string"
+        self.type = f"large_{kind}" if large else kind
         self.offset = lead
         self._len = len(keys)
         data = bytearray()
         offsets = [0]
         for k in full:
-            data += k.encode()
+            data += k if isinstance(k, bytes) else k.encode()
             offsets.append(len(data))
         self._offsets = array.array("q" if large else "i", offsets).tobytes()
         self._data = bytes(data)
@@ -2538,6 +2540,35 @@ def test_ids_of_arrow_reads_the_column_buffers(cls):
         idx.ids_of_arrow(["not", "a", "column"])
 
 
+@pytest.mark.parametrize("cls", [lexindex.CompactHashIndex, lexindex.ClosedHashIndex])
+def test_the_keyless_indexes_read_a_binary_column_as_bytes_keys(cls):
+    """A `binary` / `large_binary` column is read as the `utf8` one is, its keys hashed as their
+    bytes, so it answers what `ids_of` answers for the same `bytes` keys, UTF-8 or not."""
+    idx = cls([b"alpha", "中".encode(), *_NOT_UTF8])
+    probes = [*_NOT_UTF8, b"alpha", b"zulu", "中".encode(), b""]
+    expected = _expected(idx, probes)
+    for large in (False, True):
+        for lead in (0, 3, 11):
+            col = _Utf8Column(probes, binary=True, large=large, lead=lead)
+            assert _unpack(idx, idx.ids_of_arrow(col)) == expected
+            out = array.array("I", [7] * (len(probes) + 1))
+            idx.ids_into_arrow(col, out)
+            assert list(out) == [*expected, 7]
+    utf8 = ["alpha", "中"]
+    assert idx.ids_of_arrow(_Utf8Column(utf8, binary=True)) == idx.ids_of_arrow(_Utf8Column(utf8))
+
+
+@pytest.mark.parametrize(
+    "cls",
+    [c for c in _ARROW_CLASSES if c not in (lexindex.CompactHashIndex, lexindex.ClosedHashIndex)],
+)
+def test_the_indexes_that_store_keys_refuse_a_binary_column(cls):
+    idx = cls(["alpha"])
+    for large in (False, True):
+        with pytest.raises(TypeError, match=r"utf8 or large_utf8 column, got (large_)?binary"):
+            idx.ids_of_arrow(_Utf8Column(["alpha"], binary=True, large=large))
+
+
 def test_ids_of_arrow_nulls_are_missing():
     keys = ["a", "b", "c"]
     for cls in _ARROW_CLASSES[:3]:
@@ -2593,6 +2624,18 @@ def test_ids_of_arrow_with_pyarrow():
             assert out.tolist() == [*expected, 7]
         with pytest.raises(TypeError, match="int64"):
             idx.ids_of_arrow(pa.array([1, 2]))
+    probes_bytes = [b"\xff", b"zulu", b"alpha", b"", *_NOT_UTF8]
+    for cls in (lexindex.CompactHashIndex, lexindex.ClosedHashIndex):
+        idx = cls([b"alpha", b"", *_NOT_UTF8])
+        expected = _unpack(idx, idx.ids_of_bytes(probes_bytes))
+        for typ in (pa.binary(), pa.large_binary()):
+            for col in (
+                pa.array(probes_bytes, typ),
+                pa.chunked_array([probes_bytes[:2], probes_bytes[2:]], typ),
+            ):
+                assert _unpack(idx, idx.ids_of_arrow(col)) == expected
+    with pytest.raises(TypeError, match="got binary"):
+        lexindex.PerfectHashIndex(keys).ids_of_arrow(pa.array(probes_bytes))
     idx = lexindex.CompactHashIndex(keys)
     with_null = pa.array([probes[0], None, *probes[1:]])
     got = np.frombuffer(idx.ids_of_arrow(with_null), dtype=idx.ID_DTYPE).tolist()

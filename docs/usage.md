@@ -435,9 +435,10 @@ things across the languages: Rust's `ids_of_bytes` takes byte keys, while Python
 ids packed into `bytes` and, on these two indexes, takes keys of either kind.
 [`examples/byte_vocab.py`](https://github.com/ilgrad/lexindex/blob/main/examples/byte_vocab.py)
 maps a byte-level BPE vocabulary to its ranks, many of its tokens not UTF-8, and encodes with
-it. Not offered: the five indexes that store keys (the [design notes](design.md#keys-are-bytes)
-say what each would need), `Overlay`, an Arrow `binary` column in `ids_of_arrow`, the C ABI and
-the command line, which take UTF-8, and the Polars plugin, which reads `String` columns.
+it. `ids_of_arrow` and `ids_into_arrow` read an Arrow `binary` or `large_binary` column on these
+two, as they read a `utf8` one. Not offered: the five indexes that store keys (the
+[design notes](design.md#keys-are-bytes) say what each would need), `Overlay`, the C ABI and the
+command line, which take UTF-8, and the Polars plugin, which reads `String` columns.
 
 ## `ClosedHashIndex` — the perfect hash and nothing else
 
@@ -793,9 +794,10 @@ for probes in batches:                       # each of exactly `batch` keys
 
 ### Arrow columns, without a Python string per key
 
-`ids_of_arrow` takes an Arrow `utf8`/`large_utf8` column — a pyarrow `Array` or `ChunkedArray`, a
-pandas column of `ArrowDtype` (through its `__arrow_array__`), a polars `Series` (through
-`to_arrow()`) — and reads the keys straight out of its offset and data buffers, so no Python `str`
+`ids_of_arrow` takes an Arrow `utf8`/`large_utf8` column — and, on `CompactHashIndex` and
+`ClosedHashIndex`, which take `bytes` keys, a `binary`/`large_binary` one — a pyarrow `Array` or
+`ChunkedArray`, a pandas column of `ArrowDtype` (through its `__arrow_array__`), a polars `Series`
+(through `to_arrow()`) — and reads the keys straight out of its offset and data buffers, so no Python `str`
 is built or borrowed per key; that was half to two thirds of what the list forms cost. The answer
 is packed like `ids_of_bytes`, with `MISSING_ID` for an absent key and for a null
 (`ClosedHashIndex` raises on a null — a closed vocabulary has no id for it), and `ids_into_arrow`

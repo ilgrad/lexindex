@@ -29,12 +29,13 @@ All notable changes to this project are documented here. The format follows
   bounds and each gains a `_bytes` twin: `build_bits_bytes`, `build_bits_to_file_bytes`,
   `id_bytes`, `id_unchecked_bytes`, `contains_bytes` and `ids_of_bytes` on the first,
   `build_bytes`, `build_to_file_bytes`, `id_bytes` and `ids_of_bytes` on the second. In Python both
-  take `bytes` wherever they take `str`. A `str` key is its UTF-8 bytes, so a key built one way
-  answers the other and the blob is byte for byte the same; no format changed. A property holds
-  both to the set of their keys over random bytes, and `examples/byte_vocab.py` maps a byte-level
-  BPE vocabulary to its ranks and encodes with it. The indexes that store keys still take `str`
-  only; the design notes say what each would need. The C ABI, the Polars plugin and the command
-  line do not offer byte keys.
+  take `bytes` wherever they take `str`, and `ids_of_arrow` / `ids_into_arrow` read an Arrow
+  `binary` or `large_binary` column as they read a `utf8` one. A `str` key is its UTF-8 bytes, so
+  a key built one way answers the other and the blob is byte for byte the same; no format
+  changed. A property holds both to the set of their keys over random bytes, and
+  `examples/byte_vocab.py` maps a byte-level BPE vocabulary to its ranks and encodes with it. The
+  indexes that store keys still take `str` only; the design notes say what each would need. The C
+  ABI, the Polars plugin and the command line do not offer byte keys.
 
 - **Four Python methods the Rust side already had.** `ClosedHashIndex.build_to_file(items, path)`
   builds a closed vocabulary that does not fit in memory, as `CompactHashIndex.build_to_file` does,

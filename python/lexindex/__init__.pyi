@@ -415,9 +415,10 @@ class CompactHashIndex:
         """
 
     def ids_of_arrow(self, column: object) -> bytes:
-        """``ids_of_bytes`` over an Arrow ``utf8``/``large_utf8`` column — a pyarrow ``Array``
-        or ``ChunkedArray``, a pandas ``ArrowDtype`` column, a polars ``Series`` — read straight
-        from its offset and data buffers, so no Python string exists per key. A null comes
+        """``ids_of_bytes`` over an Arrow ``utf8``, ``large_utf8``, ``binary`` or
+        ``large_binary`` column — a pyarrow ``Array`` or ``ChunkedArray``, a pandas ``ArrowDtype``
+        column, a polars ``Series`` — read straight from its offset and data buffers, so no Python
+        string exists per key; a key is hashed as its bytes, as a ``bytes`` key is. A null comes
         back as ``MISSING_ID``."""
 
     def ids_into_arrow(self, column: object, out: Buffer) -> None:
@@ -502,9 +503,10 @@ class ClosedHashIndex:
         mistyped buffer raises ``BufferError``; one shorter than ``keys`` raises ``ValueError``."""
 
     def ids_of_arrow(self, column: object) -> bytes:
-        """``ids_of_bytes`` over an Arrow ``utf8``/``large_utf8`` column — a pyarrow ``Array``
-        or ``ChunkedArray``, a pandas ``ArrowDtype`` column, a polars ``Series`` — read straight
-        from its offset and data buffers, so no Python string exists per key. A null raises
+        """``ids_of_bytes`` over an Arrow ``utf8``, ``large_utf8``, ``binary`` or
+        ``large_binary`` column — a pyarrow ``Array`` or ``ChunkedArray``, a pandas ``ArrowDtype``
+        column, a polars ``Series`` — read straight from its offset and data buffers, so no Python
+        string exists per key; a key is hashed as its bytes, as a ``bytes`` key is. A null raises
         ``ValueError``: a closed vocabulary has no id for it."""
 
     def ids_into_arrow(self, column: object, out: Buffer) -> None:

@@ -533,7 +533,7 @@ impl PyStringIndex {
         py: Python<'py>,
         column: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let chunks = utf8_chunks(column)?;
+        let chunks = utf8_chunks(column, ArrowKeys::Utf8)?;
         let ids = self.arrow_ids(py, &chunks)?;
         Ok(PyBytes::new(py, &packed(&ids, u64::to_ne_bytes)))
     }
@@ -546,7 +546,7 @@ impl PyStringIndex {
         column: &Bound<'_, PyAny>,
         out: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let chunks = utf8_chunks(column)?;
+        let chunks = utf8_chunks(column, ArrowKeys::Utf8)?;
         let n = total_len(&chunks);
         if n == 0 {
             return writable_buffer(out);
@@ -1246,7 +1246,7 @@ impl PyPerfectHashIndex {
         py: Python<'py>,
         column: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let chunks = utf8_chunks(column)?;
+        let chunks = utf8_chunks(column, ArrowKeys::Utf8)?;
         let ids = self.arrow_ids(py, &chunks)?;
         Ok(PyBytes::new(py, &packed(&ids, u32::to_ne_bytes)))
     }
@@ -1259,7 +1259,7 @@ impl PyPerfectHashIndex {
         column: &Bound<'_, PyAny>,
         out: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let chunks = utf8_chunks(column)?;
+        let chunks = utf8_chunks(column, ArrowKeys::Utf8)?;
         let n = total_len(&chunks);
         if n == 0 {
             return writable_buffer(out);
@@ -1662,8 +1662,9 @@ impl PyCompactHashIndex {
         Ok(PyBytes::new(py, &packed))
     }
 
-    /// Batched `id` over an Arrow `utf8` / `large_utf8` column — a pyarrow `Array` or
-    /// `ChunkedArray`, a pandas column of `ArrowDtype`, a polars `Series` — packed like
+    /// Batched `id` over an Arrow `utf8`, `large_utf8`, `binary` or `large_binary` column — a
+    /// pyarrow `Array` or `ChunkedArray`, a pandas column of `ArrowDtype`, a polars `Series` —
+    /// whose keys are hashed as their bytes, as a `bytes` key is everywhere here; packed like
     /// `ids_of_bytes`: one `ID_DTYPE` item per element, `MISSING_ID` for an absent key and for a
     /// null. The keys are read from the column's offset and data buffers, so no Python string
     /// exists per key — building and borrowing those was half to two thirds of what the list forms
@@ -1673,7 +1674,7 @@ impl PyCompactHashIndex {
         py: Python<'py>,
         column: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let chunks = utf8_chunks(column)?;
+        let chunks = utf8_chunks(column, ArrowKeys::Utf8OrBinary)?;
         let ids = self.arrow_ids(py, &chunks)?;
         Ok(PyBytes::new(py, &packed(&ids, u32::to_ne_bytes)))
     }
@@ -1686,7 +1687,7 @@ impl PyCompactHashIndex {
         column: &Bound<'_, PyAny>,
         out: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let chunks = utf8_chunks(column)?;
+        let chunks = utf8_chunks(column, ArrowKeys::Utf8OrBinary)?;
         let n = total_len(&chunks);
         if n == 0 {
             return writable_buffer(out);
@@ -1959,8 +1960,9 @@ impl PyClosedHashIndex {
         Ok(PyBytes::new(py, &packed))
     }
 
-    /// Batched `id` over an Arrow `utf8` / `large_utf8` column — a pyarrow `Array` or
-    /// `ChunkedArray`, a pandas column of `ArrowDtype`, a polars `Series` — packed like
+    /// Batched `id` over an Arrow `utf8`, `large_utf8`, `binary` or `large_binary` column — a
+    /// pyarrow `Array` or `ChunkedArray`, a pandas column of `ArrowDtype`, a polars `Series` —
+    /// whose keys are hashed as their bytes, as a `bytes` key is everywhere here; packed like
     /// `ids_of_bytes`: one `ID_DTYPE` item per element, a `ValueError` for an absent key and for a
     /// null. The keys are read from the column's offset and data buffers, so no Python string
     /// exists per key — building and borrowing those was half to two thirds of what the list forms
@@ -1970,7 +1972,7 @@ impl PyClosedHashIndex {
         py: Python<'py>,
         column: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let chunks = utf8_chunks(column)?;
+        let chunks = utf8_chunks(column, ArrowKeys::Utf8OrBinary)?;
         let ids = self.arrow_ids(py, &chunks)?;
         Ok(PyBytes::new(py, &packed(&ids, u32::to_ne_bytes)))
     }
@@ -1983,7 +1985,7 @@ impl PyClosedHashIndex {
         column: &Bound<'_, PyAny>,
         out: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let chunks = utf8_chunks(column)?;
+        let chunks = utf8_chunks(column, ArrowKeys::Utf8OrBinary)?;
         let n = total_len(&chunks);
         if n == 0 {
             return writable_buffer(out);
@@ -2429,7 +2431,7 @@ impl PyDictIndex {
         py: Python<'py>,
         column: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let chunks = utf8_chunks(column)?;
+        let chunks = utf8_chunks(column, ArrowKeys::Utf8)?;
         let ids = self.arrow_ids(py, &chunks)?;
         Ok(PyBytes::new(py, &packed(&ids, u64::to_ne_bytes)))
     }
@@ -2442,7 +2444,7 @@ impl PyDictIndex {
         column: &Bound<'_, PyAny>,
         out: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let chunks = utf8_chunks(column)?;
+        let chunks = utf8_chunks(column, ArrowKeys::Utf8)?;
         let n = total_len(&chunks);
         if n == 0 {
             return writable_buffer(out);
@@ -2792,7 +2794,7 @@ impl PyHashedDictIndex {
         py: Python<'py>,
         column: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let chunks = utf8_chunks(column)?;
+        let chunks = utf8_chunks(column, ArrowKeys::Utf8)?;
         let ids = self.arrow_ids(py, &chunks)?;
         Ok(PyBytes::new(py, &packed(&ids, u64::to_ne_bytes)))
     }
@@ -2804,7 +2806,7 @@ impl PyHashedDictIndex {
         column: &Bound<'_, PyAny>,
         out: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let chunks = utf8_chunks(column)?;
+        let chunks = utf8_chunks(column, ArrowKeys::Utf8)?;
         let n = total_len(&chunks);
         if n == 0 {
             return writable_buffer(out);
@@ -3618,8 +3620,19 @@ impl PyOverlay {
 /// What `ids_into` asks of `out` when there is nothing to write: a buffer, and a writable one. Not
 /// the typed view `id_sink` takes -- an empty `array.array` hands out a pointer that fails the
 /// alignment check on some interpreter builds, and there is no item for alignment to matter to.
-/// One chunk of an Arrow `utf8` / `large_utf8` column, copied out of the three buffers a pyarrow
-/// array exposes — validity, offsets, data — so a lookup can run with the GIL released over
+/// Which Arrow columns a lookup reads keys from: every index reads `utf8` and `large_utf8`, and
+/// the two that take `bytes` keys read `binary` and `large_binary` too, whose buffers are laid out
+/// alike.
+#[derive(Clone, Copy)]
+enum ArrowKeys {
+    Utf8,
+    #[cfg(feature = "mph")]
+    Utf8OrBinary,
+}
+
+/// One chunk of an Arrow `utf8` / `large_utf8` column (or `binary` / `large_binary`, where
+/// [`ArrowKeys`] admits it), copied out of the three buffers a pyarrow array exposes — validity,
+/// offsets, data — so a lookup can run with the GIL released over
 /// memory it owns. The copy is the price of the buffer protocol over the C Data Interface, and it
 /// is a `memcpy` against a hash and a cache miss per key; no per-key Python object exists at all.
 ///
@@ -3641,14 +3654,24 @@ struct Utf8Chunk {
 }
 
 impl Utf8Chunk {
-    fn of(array: &Bound<'_, PyAny>) -> PyResult<Self> {
+    fn of(array: &Bound<'_, PyAny>, keys: ArrowKeys) -> PyResult<Self> {
         let kind = array.getattr("type")?.str()?.to_string_lossy().into_owned();
-        let wide = match kind.as_str() {
-            "string" => false,
-            "large_string" => true,
-            other => {
+        let wide = match (kind.as_str(), keys) {
+            ("string", _) => false,
+            ("large_string", _) => true,
+            #[cfg(feature = "mph")]
+            ("binary", ArrowKeys::Utf8OrBinary) => false,
+            #[cfg(feature = "mph")]
+            ("large_binary", ArrowKeys::Utf8OrBinary) => true,
+            (other, ArrowKeys::Utf8) => {
                 return Err(PyTypeError::new_err(format!(
                     "expected an Arrow utf8 or large_utf8 column, got {other}"
+                )));
+            }
+            #[cfg(feature = "mph")]
+            (other, ArrowKeys::Utf8OrBinary) => {
+                return Err(PyTypeError::new_err(format!(
+                    "expected an Arrow utf8, large_utf8, binary or large_binary column, got {other}"
                 )));
             }
         };
@@ -3807,28 +3830,27 @@ fn copy_range(
 /// The chunks of whatever holds an Arrow string column: a pyarrow `Array` (one) or `ChunkedArray`
 /// (its `chunks`), anything with `__arrow_array__` (a pandas `ArrowDtype` column's `.array`, or
 /// the column itself), or a polars `Series` through `to_arrow()`.
-fn utf8_chunks(column: &Bound<'_, PyAny>) -> PyResult<Vec<Utf8Chunk>> {
+fn utf8_chunks(column: &Bound<'_, PyAny>, keys: ArrowKeys) -> PyResult<Vec<Utf8Chunk>> {
     if column.hasattr("buffers")? {
-        return Ok(vec![Utf8Chunk::of(column)?]);
+        return Ok(vec![Utf8Chunk::of(column, keys)?]);
     }
     if column.hasattr("chunks")? {
         let chunks: Vec<Bound<'_, PyAny>> = column.getattr("chunks")?.extract()?;
-        return chunks.iter().map(Utf8Chunk::of).collect();
+        return chunks.iter().map(|c| Utf8Chunk::of(c, keys)).collect();
     }
     if column.hasattr("__arrow_array__")? {
-        return utf8_chunks(&column.call_method0("__arrow_array__")?);
+        return utf8_chunks(&column.call_method0("__arrow_array__")?, keys);
     }
     if let Ok(inner) = column.getattr("array") {
         if inner.hasattr("__arrow_array__")? {
-            return utf8_chunks(&inner.call_method0("__arrow_array__")?);
+            return utf8_chunks(&inner.call_method0("__arrow_array__")?, keys);
         }
     }
     if column.hasattr("to_arrow")? {
-        return utf8_chunks(&column.call_method0("to_arrow")?);
+        return utf8_chunks(&column.call_method0("to_arrow")?, keys);
     }
     Err(PyTypeError::new_err(
-        "expected a pyarrow utf8/large_utf8 Array or ChunkedArray, a pandas ArrowDtype column, \
-         or a polars Series",
+        "expected a pyarrow Array or ChunkedArray, a pandas ArrowDtype column, or a polars Series",
     ))
 }
 
