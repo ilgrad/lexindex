@@ -139,7 +139,8 @@ impl std::fmt::Debug for SharedBytes {
     }
 }
 
-/// Best-effort prefetch of the cache line holding `data[i]`; no-op off x86_64 or out of range.
+/// Best-effort prefetch of the cache line holding `data[i]` into L1 on x86_64 and aarch64; a no-op
+/// on every other architecture, or out of range.
 #[inline(always)]
 pub(crate) fn prefetch_byte(data: &[u8], i: usize) {
     prefetch(data, i);
@@ -164,7 +165,9 @@ pub(crate) fn prefetch_unchecked<T>(data: &[T], i: usize) {
             data.as_ptr().wrapping_add(i).cast(),
         )
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    prfm(data.as_ptr().wrapping_add(i).cast());
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let _ = (data, i);
 }
 
@@ -189,8 +192,28 @@ pub(crate) fn prefetch<T>(data: &[T], i: usize) {
             )
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    if i < data.len() {
+        prfm(data.as_ptr().wrapping_add(i).cast());
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let _ = (data, i);
+}
+
+/// `prfm pldl1keep`, the aarch64 counterpart of `_mm_prefetch` with `_MM_HINT_T0`, through `asm!`
+/// since `core::arch::aarch64::_prefetch` is not stable.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn prfm(p: *const u8) {
+    // SAFETY: `prfm` is a hint: it neither faults nor reads or writes memory the program can see,
+    // whatever the address, so `nomem` holds and no pointer validity is needed.
+    unsafe {
+        std::arch::asm!(
+            "prfm pldl1keep, [{p}]",
+            p = in(reg) p,
+            options(nomem, nostack, preserves_flags)
+        )
+    }
 }
 
 // Process-wide temp-name counter (module scope so a test can predict the next name); keeps two

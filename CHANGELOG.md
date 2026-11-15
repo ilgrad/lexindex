@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **The batch paths prefetch on aarch64.** Every software prefetch in the crate ends in two helpers,
+  which issued `_mm_prefetch` on x86_64 and nothing anywhere else; on aarch64 they now issue
+  `prfm pldl1keep` through `asm!`, so `ids_of` on the hash indexes and `DictIndex` look ahead on
+  Linux arm64 and Apple silicon as they do on x86_64. Every other architecture still prefetches
+  nothing. Answers are unchanged: a prefetch is a hint.
+
 ## [5.0.0] — 2026-11-06
 
 ### Deprecated

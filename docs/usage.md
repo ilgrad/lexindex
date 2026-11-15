@@ -975,6 +975,10 @@ check, `popcnt` for the perfect
 hash's remap of the keys its first level bumped. A build whose
 `target-cpu` has the feature compiles that check to a constant.
 
+The batch lookups prefetch the lines their next keys will read: `_mm_prefetch` on x86-64 and
+`prfm` on aarch64, both part of the baseline. Every other architecture — 32-bit x86, wasm32, s390x
+and the rest — prefetches nothing; its batches answer the same and wait on each miss in turn.
+
 Profile-guided optimisation is yours to run, with `cargo-pgo` and a workload of the operations your
 program serves. On lexindex's harness, a workload of twelve runs over five of the indexes took
 1.3–2.9 % of the instructions off the `DictIndex` lookups and added 1.9–2.6 % to the `StringIndex`
