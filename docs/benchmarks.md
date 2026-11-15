@@ -2031,11 +2031,11 @@ that campaign unrouted and 0.91–0.92 routed, at sizes up to 0.6 % smaller, and
 reads 0.96–1.02 (median 0.97). Other work while the 1 403 processes behind the table
 ran: median 0.02 busy CPUs, most 0.75.</sub>
 
-lexindex is on the front on all thirteen corpora — `DictIndex` on twelve, `StringIndex` on
-`numeric`, `HashedDictIndex` on every one — and `DictIndex` builds before every other structure on
-twelve, and second to `PerfectHashIndex` on `urls`, 335 ms against 277. It is ahead of the fastest
-build from elsewhere by 1.8× on `words` and `titles-en` and 2.1–8.1× on the rest. It is the smallest structure the campaign times on
-twelve of them, by 7.4 % on `opaque` up to 31 % on `dna`, the labelled build of block 1024 on `domains`, `idents`,
+lexindex is on the front on <!-- count: frontier bench/results/frontier-1m-2026-11-05-arz-ea82db8.json on=front who=lexindex -->all thirteen<!-- /count --> corpora — `DictIndex` on <!-- count: frontier bench/results/frontier-1m-2026-11-05-arz-ea82db8.json on=front who=dict -->twelve<!-- /count -->, `StringIndex` on
+`numeric`, `HashedDictIndex` on <!-- count: frontier bench/results/frontier-1m-2026-11-05-arz-ea82db8.json on=front who=hashed-closed -->all thirteen<!-- /count --> — and `DictIndex` builds before every other structure
+on <!-- count: frontier bench/results/frontier-1m-2026-11-05-arz-ea82db8.json on=build who=dict -->twelve<!-- /count -->, and second to `PerfectHashIndex` on `urls`, 335 ms against 277. It is ahead of the fastest
+build from elsewhere by 1.8× on `words` and `titles-en` and 2.1–8.1× on the rest. It is the smallest structure the campaign times
+on <!-- count: frontier bench/results/frontier-1m-2026-11-05-arz-ea82db8.json on=size who=dict -->twelve<!-- /count --> of them, by 7.4 % on `opaque` up to 31 % on `dna`, the labelled build of block 1024 on `domains`, `idents`,
 `paths`, `pypi`, `titles-en` and `urls` and the plain one elsewhere: 2.50 bytes a key on `words`
 against MARISA's 2.98 at ρ=2, 4.23 on `dna` against CoCo-trie's 6.14, 6.67 on `titles-ru` against
 8.61, 17.89 on `uuid` against PDT's 21.44 from a 16.2-second build. `paths` is the cell that turned
@@ -2171,10 +2171,10 @@ beside every competitor. The competitors read
 median 1.03, every size byte-identical. Other work while the 620 processes ran: median 0.01 busy
 CPUs, most 0.13.</sub>
 
-At ten times the keys lexindex is on the front of all six corpora, and nothing from elsewhere is on
-any of them: `HashedDictIndex` closed on all six, `DictIndex` on five, and `StringIndex` on
+At ten times the keys lexindex is on the front of <!-- count: frontier bench/results/frontier-10m-2026-11-05-arz-7b65814.json on=front who=lexindex -->all six<!-- /count --> corpora, and nothing from elsewhere is on
+any of them: `HashedDictIndex` closed on <!-- count: frontier bench/results/frontier-10m-2026-11-05-arz-7b65814.json on=front who=hashed-closed -->all six<!-- /count -->, `DictIndex` on <!-- count: frontier bench/results/frontier-10m-2026-11-05-arz-7b65814.json on=front who=dict -->five<!-- /count -->, and `StringIndex` on
 `numeric`, where it is the smallest and the fastest exact search. `DictIndex` is the smallest
-structure on the other five: `dna` at 3.81 bytes a key at block 1024 against C²-CoCo's 5.98 at ρ=1,
+structure on the other <!-- count: frontier bench/results/frontier-10m-2026-11-05-arz-7b65814.json on=size who=dict -->five<!-- /count -->: `dna` at 3.81 bytes a key at block 1024 against C²-CoCo's 5.98 at ρ=1,
 `opaque` 9.95 against PDT's 13.73 and `uuid` 17.42 against PDT's 20.59 — builds of 113 and 124
 seconds against 0.9 and 1.2 — and, by a narrower 9.8 % and 10.8 % with the labelled build and 6.1 %
 and 7.0 % without it, `titles-en` and `urls` against

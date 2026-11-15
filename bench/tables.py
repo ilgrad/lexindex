@@ -32,6 +32,17 @@ column counting the corpora won, level and lost, so that no count of corpora is 
 `freshness` table names no artifact of its own: it is read off the page it sits on, one row
 a section, from the dates in the artifact names the section cites and the releases in the changelog,
 so that how old a section is cannot be claimed and then forgotten.
+
+A count inside a sentence is rendered the same way, between two markers on one line:
+
+    <!-- count: frontier bench/results/<artifact>.json on=front who=dict -->twelve<!-- /count -->
+
+A `frontier` count is the corpora on which `who` is on the size-latency front (`on=front`), or is
+the smallest (`on=size`) or the first built (`on=build`) of every structure the campaign times. A
+`scoreboard` count is the corpora of a `column` with a `verdict`, or with `show=names` their names
+and `show=range` their ratios. A `marisa-floor` count is the corpora on which lexindex's smallest,
+or with `who=dict1024` its block-1024 dictionary, is smaller than MARISA at its smallest, as files
+(`by=file`) or mapped (`by=mapped`); `show=margin` is the narrowest margin and its corpus.
 """
 
 import argparse
@@ -42,10 +53,14 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-FILES = ("README.md", "docs/benchmarks.md")
+FILES = ("README.md", "docs/benchmarks.md", "docs/index.md")
 
 OPEN = re.compile(r"^<!-- table: (?P<kind>[\w-]+) (?P<artifact>\S+)(?P<opts>[^>]*)-->$", re.M)
 CLOSE = "<!-- /table -->"
+COUNT = re.compile(
+    r"<!-- count: (?P<kind>[\w-]+) (?P<artifact>\S+)(?P<opts>[^>]*)-->(?P<body>[^<\n]*)"
+    r"<!-- /count -->"
+)
 # How far past a block the caption is looked for; a citation further away than this is prose.
 CAPTION_LINES = 20
 ARTIFACT_LINK = re.compile(r"bench/results/((?:compare|frontier|marisa-floor)-[\w.-]+\.json)")
@@ -341,6 +356,110 @@ def _summary(cells: list[dict]) -> str:
     return "\n".join(sentences)
 
 
+NUMBER = (
+    "none",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "eleven",
+    "twelve",
+    "thirteen",
+    "fourteen",
+    "fifteen",
+    "sixteen",
+    "seventeen",
+    "eighteen",
+    "nineteen",
+    "twenty",
+)
+# Which structures a frontier count asks about, by the campaign's structure names.
+WHO = {
+    "lexindex": lambda s: s.startswith("lexindex "),
+    "dict": lambda s: s.startswith("lexindex Dict "),
+    "string": lambda s: s == "lexindex StringIndex",
+    "hashed-closed": lambda s: s == "lexindex HashedDict closed",
+}
+FIRST = {"size": "bytes_per_key", "build": "build_ms"}
+
+
+def _option(opts: dict[str, str], name: str, choices, default: str | None = None) -> str:
+    value = opts.get(name, default)
+    if value not in choices:
+        raise ValueError(f"`{name}={value}` is not one of {', '.join(sorted(choices))}")
+    return value
+
+
+def _count(n: int, total: int) -> str:
+    return f"all {NUMBER[total]}" if n == total else NUMBER[n]
+
+
+def _names(cells: list[dict]) -> str:
+    # The campaign's corpus names carry their scale (`dna-1000000`, `pypi-full`); prose drops it.
+    names = [f"`{c['corpus'].rsplit('-', 1)[0]}`" for c in cells]
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+def count_frontier(artifact: dict, opts: dict[str, str]) -> str:
+    who = WHO[_option(opts, "who", WHO)]
+    on = _option(opts, "on", {"front", *FIRST})
+    corpora = FRONTIER.corpora_of(artifact)
+    hits = 0
+    for corpus in corpora:
+        if on == "front":
+            hits += any(who(s) for s in FRONTIER.front(corpus["cells"]))
+            continue
+        rows = [
+            c
+            for c in corpus["cells"]
+            if FRONTIER.measured(c) and c["structure"] not in FRONTIER.REFERENCE
+        ]
+        hits += who(min(rows, key=lambda c: c[FIRST[on]])["structure"])
+    return _count(hits, len(corpora))
+
+
+def count_scoreboard(artifact: dict, opts: dict[str, str]) -> str:
+    column = _option(opts, "column", SCOREBOARD)
+    verdict = _option(opts, "verdict", {"won", "level", "lost"})
+    show = _option(opts, "show", {"n", "names", "range"}, "n")
+    cells = [c for c in scoreboard(artifact) if c["column"] == column]
+    these = [c for c in cells if c["verdict"] == verdict]
+    if show == "n":
+        return _count(len(these), len(cells))
+    if show == "names":
+        return _names(these)
+    low, high = min(c["ratio"] for c in these), max(c["ratio"] for c in these)
+    return _ratio(low) if low == high else f"{_ratio(low)} to {_ratio(high)}"
+
+
+def count_floor(artifact: dict, opts: dict[str, str]) -> str:
+    mapped = _option(opts, "by", {"file", "mapped"}) == "mapped"
+    block = _option(opts, "who", {"lexindex", "dict1024"}, "lexindex") == "dict1024"
+    show = _option(opts, "show", {"n", "margin"}, "n")
+    margins = []
+    for corpus in artifact["corpora"]:
+        rows = [
+            r
+            for r in corpus["resident"]["lexindex"]
+            if not block or r["structure"].startswith("Dict 1024")
+        ]
+        ours = min(rows, key=lambda row: row["blob"])
+        theirs = next(m for m in corpus["resident"]["marisa"] if "smallest_io" in m["roles"])
+        a = ours["blob"] + (ours["mmap_heap"] if mapped else 0)
+        b = theirs["bytes_io"] + (theirs["mmap_heap"] if mapped else 0)
+        margins.append(((b - a) / b, corpus))
+    if show == "n":
+        return _count(sum(m > 0 for m, _ in margins), len(margins))
+    margin, corpus = min(margins, key=lambda m: m[0])
+    return f"{100 * margin:.1f} % on {_names([corpus])}"
+
+
 def _as_of(day: str, releases: list[tuple[str, str]]) -> str:
     """The release dated `day`, or main past the newest one before it; `releases` is newest first.
 
@@ -384,6 +503,36 @@ RENDERERS = {
     "marisa-floor": render_floor,
     "scoreboard": render_scoreboard,
 }
+COUNTS = {
+    "frontier": count_frontier,
+    "scoreboard": count_scoreboard,
+    "marisa-floor": count_floor,
+}
+
+
+def counts(name: str, text: str, write: bool) -> tuple[str, int]:
+    """The page with every count re-rendered, and how many differed from what it said."""
+    bad = 0
+
+    def render(m: re.Match) -> str:
+        nonlocal bad
+        kind, artifact = m.group("kind"), m.group("artifact")
+        if kind not in COUNTS:
+            raise SystemExit(f"{name}: no renderer for a `{kind}` count")
+        opts = dict(kv.split("=", 1) for kv in m.group("opts").split() if "=" in kv)
+        data = json.loads((ROOT / artifact).read_text(encoding="utf-8"))
+        try:
+            want = COUNTS[kind](data, opts)
+        except ValueError as e:
+            raise SystemExit(f"{name}: {e}") from e
+        if want != m.group("body"):
+            bad += 1
+            verb = "rewrote" if write else "says"
+            print(f"{name}: {verb} `{m.group('body')}` where {artifact} gives `{want}`")
+        whole, at = m.group(0), m.start()
+        return whole[: m.start("body") - at] + want + whole[m.end("body") - at :]
+
+    return COUNT.sub(render, text), bad
 
 
 def blocks(text: str):
@@ -458,6 +607,8 @@ def process(write: bool) -> int:
                 print(f"{name}: the {kind} table does not match {artifact}")
                 for line in _diff(have, want):
                     print(f"  {line}")
+        out, wrong = counts(name, out, write)
+        bad += wrong
         if write and out != text:
             path.write_text(out, encoding="utf-8")
     if bad and not write:
