@@ -306,6 +306,22 @@ mod tests {
         assert!(width > 28, "{width}");
     }
 
+    /// The same fallback in the array with no bases. Twenty-eight is the widest pair that still
+    /// shares a word; a blob may declare any width up to `MAX_WIDTH`.
+    #[test]
+    fn a_wide_packed_array_reads_its_pairs_one_entry_at_a_time() {
+        for width in [28, 29, 33, MAX_WIDTH] {
+            let mut values: Vec<u64> = (0..100u64)
+                .map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - width))
+                .collect();
+            values.push((1 << width) - 1);
+            let p = Packed::new(SharedBytes::from_owned(packed_pack(&values, width)), width);
+            for (i, w) in values.windows(2).enumerate() {
+                assert_eq!(p.pair(i), (w[0], w[1]), "width {width}, pair {i}");
+            }
+        }
+    }
+
     #[test]
     fn a_wide_jump_only_widens_its_own_superblock_scheme() {
         // The width is global, so one long block widens every delta -- but the bases mean the
