@@ -141,8 +141,12 @@ indexed by the id; the ids are ranks, so the sorted, deduplicated words line up 
 ```python
 from lexindex import DoubleArrayIndex
 
-clean = {"NYC": "New York City", "new york": "New York City", "big apple": "New York City",
-         "LA": "Los Angeles"}
+clean = {
+    "NYC": "New York City",
+    "new york": "New York City",
+    "big apple": "New York City",
+    "LA": "Los Angeles",
+}
 
 words = sorted(clean)
 lex = DoubleArrayIndex(words)
