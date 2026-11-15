@@ -289,7 +289,8 @@ pub mod fuzzing {
         crate::PerfectHashIndex::fuzz_parse_frame(bytes, verify)
     }
 
-    /// Load a standalone `MPH2` (or 1.0's `MPH1`) blob and query the table it produced.
+    /// Load a standalone `MPH3` blob (or an `MPH2` one, or 1.0's `MPH1`) and query the table it
+    /// produced.
     ///
     /// The other targets reach this format only through a `BMP9`/`BCH9` header, which means a
     /// mutation has to keep two checksums and a length identity intact before the MPH region is
