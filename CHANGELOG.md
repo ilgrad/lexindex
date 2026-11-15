@@ -31,6 +31,14 @@ All notable changes to this project are documented here. The format follows
   about 39 for each byte of its longest key. It is asked only for a level wide enough to split now;
   the blob is the same.
 
+### Changed
+
+- **The batch paths prefetch on aarch64.** Every software prefetch in the crate ends in two helpers,
+  which issued `_mm_prefetch` on x86_64 and nothing anywhere else; on aarch64 they now issue
+  `prfm pldl1keep` through `asm!`, so `ids_of` on the hash indexes and `DictIndex` look ahead on
+  Linux arm64 and Apple silicon as they do on x86_64. Every other architecture still prefetches
+  nothing. Answers are unchanged: a prefetch is a hint.
+
 ## [5.0.0] — 2026-11-06
 
 ### Deprecated
