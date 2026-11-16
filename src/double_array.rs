@@ -66,6 +66,10 @@ const NO_WORD: u32 = u32::MAX;
 /// Texts up to this many bytes are decoded into buffers on the stack.
 const STACK_TEXT: usize = 256;
 
+/// Characters a scan of a longer text decodes at a time. A walk that reaches the end of the window
+/// keeps its start and refills; one longer than the window doubles it.
+const SCAN_WINDOW: usize = 1024;
+
 /// An immutable character-wise double-array trie over a set of strings.
 pub struct DoubleArrayIndex {
     /// The whole blob, for [`to_bytes`](Self::to_bytes) and [`save`](Self::save).
@@ -113,6 +117,112 @@ unsafe fn decode(b: &[u8], i: usize) -> (u32, usize) {
                 4,
             )
         }
+    }
+}
+
+/// A run of `n` of a text's characters decoded for a scan: `labels[c]` is the label of character
+/// `first + c` and `labels[n]` a 0, where every walk ends at the latest; `ends[c]` is the byte where
+/// character `first + c` starts and `ends[n]` the byte after the last. The 0 is the text's end, or
+/// the window's, past which [`refill`](Self::refill) decodes more.
+trait Window {
+    /// `(labels, ends, first)`.
+    fn view(&self) -> (&[u16], &[usize], usize);
+
+    /// Keep the characters from `keep` on, as characters `0..`, and decode more after them;
+    /// `false`, and nothing changed, once the text is decoded to its end.
+    fn refill(&mut self, keep: usize) -> bool;
+}
+
+/// A short text decoded whole, on the stack.
+struct Whole<'a> {
+    labels: &'a [u16],
+    ends: &'a [usize],
+}
+
+impl Window for Whole<'_> {
+    #[inline(always)]
+    fn view(&self) -> (&[u16], &[usize], usize) {
+        (self.labels, self.ends, 0)
+    }
+
+    #[inline(always)]
+    fn refill(&mut self, _: usize) -> bool {
+        false
+    }
+}
+
+/// A long text decoded [`SCAN_WINDOW`] characters at a time, so a scan holds a window and its longest
+/// walk rather than ten bytes for every byte of the text.
+struct Sliding<'a> {
+    index: &'a DoubleArrayIndex,
+    /// The characters not yet decoded.
+    rest: std::str::Chars<'a>,
+    /// The text's length in bytes, less which `rest`'s is the byte the last character decoded ends at.
+    len: usize,
+    /// One entry more than the characters a fill stops at, of which the first `n + 1` are the window.
+    labels: Vec<u16>,
+    ends: Vec<usize>,
+    n: usize,
+    first: usize,
+}
+
+impl<'a> Sliding<'a> {
+    fn new(index: &'a DoubleArrayIndex, text: &'a str) -> Self {
+        let cap = SCAN_WINDOW.min(text.len());
+        let mut window = Self {
+            index,
+            rest: text.chars(),
+            len: text.len(),
+            labels: vec![0; cap + 1],
+            ends: vec![0; cap + 1],
+            n: 0,
+            first: 0,
+        };
+        window.fill();
+        window
+    }
+
+    /// Decode until the buffers are full or the text ends, then the final 0.
+    fn fill(&mut self) {
+        let index = self.index;
+        let (table, table_len) = (index.table.as_ptr(), index.table.len() / 2);
+        let cap = self.labels.len() - 1;
+        // Locals, not the fields: a write through the buffers could alias a field, which would then
+        // be stored and reloaded at every character.
+        let (mut rest, len, mut n) = (self.rest.clone(), self.len, self.n);
+        for (label, end) in self.labels[n..cap].iter_mut().zip(&mut self.ends[n + 1..]) {
+            let Some(c) = rest.next() else { break };
+            // Written as `u16`: every label is, and the table stores them so.
+            *label = index.label(table, table_len, u32::from(c)) as u16;
+            *end = len - rest.as_str().len();
+            n += 1;
+        }
+        self.labels[n] = 0;
+        self.rest = rest;
+        self.n = n;
+    }
+}
+
+impl Window for Sliding<'_> {
+    #[inline(always)]
+    fn view(&self) -> (&[u16], &[usize], usize) {
+        (&self.labels[..=self.n], &self.ends[..=self.n], self.first)
+    }
+
+    fn refill(&mut self, keep: usize) -> bool {
+        if self.rest.as_str().is_empty() {
+            return false;
+        }
+        self.labels.copy_within(keep..self.n, 0);
+        self.ends.copy_within(keep..=self.n, 0);
+        self.n -= keep;
+        self.first += keep;
+        if self.n == self.labels.len() - 1 {
+            self.labels.resize(2 * self.n + 1, 0);
+            self.ends.resize(2 * self.n + 1, 0);
+        }
+        self.fill();
+        true
     }
 }
 
@@ -1002,7 +1112,9 @@ impl DoubleArrayIndex {
     ///
     /// The whole-text form of [`for_each_common_prefix`](Self::for_each_common_prefix) that a
     /// dictionary segmenter runs at every character. Each character is decoded and looked up once,
-    /// rather than once for every walk that reaches it.
+    /// rather than once for every walk that reaches it. The text is decoded 1 024 characters at a
+    /// time, so a scan holds about ten kilobytes of it however long it is, and more only while a
+    /// walk runs longer than that.
     ///
     /// ```
     /// use lexindex::DoubleArrayIndex;
@@ -1076,27 +1188,8 @@ impl DoubleArrayIndex {
         self.matches(text, boundary, |p, j, _, _, id| f(p, j, id));
     }
 
-    /// `walk(labels, ends)` over `text` decoded once: `labels[c]` is the label of character `c` and
-    /// `labels[n]` a final 0, where every walk ends at the latest; `ends[c]` is the byte where
-    /// character `c` starts and `ends[n]` the text's length.
-    #[inline(always)]
-    fn decoded(&self, text: &str, walk: impl FnOnce(&[u16], &[usize])) {
-        if text.len() <= STACK_TEXT {
-            let mut labels = [MaybeUninit::<u16>::uninit(); STACK_TEXT + 1];
-            let mut ends = [MaybeUninit::<usize>::uninit(); STACK_TEXT + 1];
-            let (labels, ends) = self.decode_into(text, &mut labels, &mut ends);
-            walk(labels, ends);
-        } else {
-            let mut labels = Vec::<u16>::with_capacity(text.len() + 1);
-            let mut ends = Vec::<usize>::with_capacity(text.len() + 1);
-            let (labels, ends) =
-                self.decode_into(text, labels.spare_capacity_mut(), ends.spare_capacity_mut());
-            walk(labels, ends);
-        }
-    }
-
-    /// [`decoded`](Self::decoded)'s two arrays, written into buffers of at least `text.len() + 1`
-    /// entries each.
+    /// `text` decoded whole into `labels` and `ends` as a [`Window`] holds them, written into
+    /// buffers of at least `text.len() + 1` entries each.
     #[inline(always)]
     fn decode_into<'a>(
         &self,
@@ -1138,17 +1231,44 @@ impl DoubleArrayIndex {
     /// The occurrence walk, reporting every match in characters and in bytes: `f(first
     /// character, one past the last, start byte, end byte, id)`.
     #[inline(always)]
-    fn occurrences(&self, text: &str, mut f: impl FnMut(usize, usize, usize, usize, u64)) {
-        self.decoded(text, |labels, ends| {
-            let n = labels.len() - 1;
-            let (slots, n_slots) = (self.slots.as_ptr(), self.slots.len() / 8);
-            for p in 0..n {
-                let mut base = 0usize;
-                let mut j = p;
+    fn occurrences(&self, text: &str, f: impl FnMut(usize, usize, usize, usize, u64)) {
+        if text.len() <= STACK_TEXT {
+            let mut labels = [MaybeUninit::<u16>::uninit(); STACK_TEXT + 1];
+            let mut ends = [MaybeUninit::<usize>::uninit(); STACK_TEXT + 1];
+            let (labels, ends) = self.decode_into(text, &mut labels, &mut ends);
+            self.occurrences_in(&mut Whole { labels, ends }, f);
+        } else {
+            self.occurrences_in(&mut Sliding::new(self, text), f);
+        }
+    }
+
+    #[inline(always)]
+    fn occurrences_in(
+        &self,
+        w: &mut impl Window,
+        mut f: impl FnMut(usize, usize, usize, usize, u64),
+    ) {
+        let (slots, n_slots) = (self.slots.as_ptr(), self.slots.len() / 8);
+        let mut p = 0;
+        let (mut labels, mut ends, mut first) = w.view();
+        loop {
+            if p == labels.len() - 1 {
+                if !w.refill(p) {
+                    return;
+                }
+                (labels, ends, first) = w.view();
+                p = 0;
+            }
+            let mut base = 0usize;
+            let mut j = p;
+            loop {
+                let n = labels.len() - 1;
+                let mut cut = false;
                 loop {
                     // SAFETY: a walk from `p` stops at the final 0 label at the latest, so `j <= n`.
                     let x = u64::from(unsafe { *labels.get_unchecked(j) });
                     if x == 0 {
+                        cut = j == n;
                         break;
                     }
                     // SAFETY: as in `id`.
@@ -1161,15 +1281,27 @@ impl DoubleArrayIndex {
                         // SAFETY: `p < j <= n`, and `ends` has `n + 1` entries.
                         let (start, end) =
                             unsafe { (*ends.get_unchecked(p), *ends.get_unchecked(j)) };
-                        f(p, j, start, end, v >> ID_SHIFT);
+                        f(first + p, first + j, start, end, v >> ID_SHIFT);
                     }
                     if v & LEAF != 0 {
                         break;
                     }
                     base = ((v >> BASE_SHIFT) & BASE_MASK) as usize;
                 }
+                // The 0 at the window's end is not the text's: the walk goes on in the next window.
+                if !cut {
+                    break;
+                }
+                let more = w.refill(p);
+                (labels, ends, first) = w.view();
+                if !more {
+                    break;
+                }
+                j -= p;
+                p = 0;
             }
-        });
+            p += 1;
+        }
     }
 
     /// The leftmost-longest walk over the decoded text, reporting each match in characters and in
@@ -1179,21 +1311,49 @@ impl DoubleArrayIndex {
         &self,
         text: &str,
         boundary: MatchBoundary,
+        f: impl FnMut(usize, usize, usize, usize, u64),
+    ) {
+        if text.len() <= STACK_TEXT {
+            let mut labels = [MaybeUninit::<u16>::uninit(); STACK_TEXT + 1];
+            let mut ends = [MaybeUninit::<usize>::uninit(); STACK_TEXT + 1];
+            let (labels, ends) = self.decode_into(text, &mut labels, &mut ends);
+            self.matches_in(&mut Whole { labels, ends }, text, boundary, f);
+        } else {
+            self.matches_in(&mut Sliding::new(self, text), text, boundary, f);
+        }
+    }
+
+    #[inline(always)]
+    fn matches_in(
+        &self,
+        w: &mut impl Window,
+        text: &str,
+        boundary: MatchBoundary,
         mut f: impl FnMut(usize, usize, usize, usize, u64),
     ) {
-        self.decoded(text, |labels, ends| {
-            let n = labels.len() - 1;
-            let (slots, n_slots) = (self.slots.as_ptr(), self.slots.len() / 8);
-            let mut p = 0;
-            while p < n {
-                let mut longest = None;
-                if boundary.opens(text, ends[p]) {
-                    let mut base = 0usize;
-                    let mut j = p;
+        let (slots, n_slots) = (self.slots.as_ptr(), self.slots.len() / 8);
+        let mut p = 0;
+        let (mut labels, mut ends, mut first) = w.view();
+        loop {
+            if p == labels.len() - 1 {
+                if !w.refill(p) {
+                    return;
+                }
+                (labels, ends, first) = w.view();
+                p = 0;
+            }
+            let mut longest = None;
+            if boundary.opens(text, ends[p]) {
+                let mut base = 0usize;
+                let mut j = p;
+                loop {
+                    let n = labels.len() - 1;
+                    let mut cut = false;
                     loop {
-                        // SAFETY: as in `occurrences`.
+                        // SAFETY: as in `occurrences_in`.
                         let x = u64::from(unsafe { *labels.get_unchecked(j) });
                         if x == 0 {
+                            cut = j == n;
                             break;
                         }
                         // SAFETY: as in `id`.
@@ -1210,16 +1370,29 @@ impl DoubleArrayIndex {
                         }
                         base = ((v >> BASE_SHIFT) & BASE_MASK) as usize;
                     }
-                }
-                match longest {
-                    Some((j, id)) => {
-                        f(p, j, ends[p], ends[j], id);
-                        p = j;
+                    if !cut {
+                        break;
                     }
-                    None => p += 1,
+                    let more = w.refill(p);
+                    (labels, ends, first) = w.view();
+                    if !more {
+                        break;
+                    }
+                    j -= p;
+                    if let Some((end, _)) = &mut longest {
+                        *end -= p;
+                    }
+                    p = 0;
                 }
             }
-        });
+            match longest {
+                Some((j, id)) => {
+                    f(first + p, first + j, ends[p], ends[j], id);
+                    p = j;
+                }
+                None => p += 1,
+            }
+        }
     }
 
     /// Serialise to `[magic "BDA1"][n u64][empty u64][slots u64][table u32][supp u32]
@@ -1498,6 +1671,65 @@ impl std::fmt::Debug for DoubleArrayIndex {
 mod tests {
     use super::*;
     use crate::StringIndex;
+
+    /// A text several [`SCAN_WINDOW`]s long, with keys of one to four bytes a character that
+    /// straddle each refill seam and one key longer than a window, which makes a walk grow the
+    /// window: both scans answer what a walk from every character of the whole text answers, and
+    /// what `StringIndex`'s scan answers.
+    #[test]
+    fn a_long_text_scans_across_its_window_seams_as_a_whole_one() {
+        let long: String = "ab".repeat(SCAN_WINDOW);
+        let keys = [
+            "a",
+            "ab",
+            "ba",
+            "bab",
+            "b中",
+            "中b",
+            "😀",
+            "😀a",
+            "é",
+            "éé",
+            " a",
+            "ab ab",
+            &long,
+            &"abab".repeat(40),
+        ];
+        let idx = DoubleArrayIndex::build(keys).unwrap();
+        let mut text = String::new();
+        for i in 0..7 * SCAN_WINDOW {
+            text.push(['a', 'b', '中', 'b', 'a', '😀', ' ', 'é', 'é'][i % 9]);
+        }
+        let middle = text.char_indices().nth(7 * SCAN_WINDOW / 2).unwrap().0;
+        text.insert_str(middle, &long);
+        text.push_str(&long);
+        text.push('é');
+        assert!(text.chars().count() > 8 * SCAN_WINDOW);
+        let mut want = Vec::new();
+        for (start, _) in text.char_indices() {
+            idx.for_each_common_prefix(&text[start..], |end, id| {
+                if end > 0 {
+                    want.push((start, start + end, id));
+                }
+            });
+        }
+        let mut got = Vec::new();
+        idx.for_each_occurrence(&text, |s, e, id| got.push((s, e, id)));
+        assert_eq!(got, want);
+        let long_id = idx.id(&long).unwrap();
+        let tail = text.len() - 'é'.len_utf8() - long.len();
+        assert!(got.contains(&(middle, middle + long.len(), long_id)));
+        assert!(got.contains(&(tail, tail + long.len(), long_id)));
+        let si = StringIndex::build(keys).unwrap();
+        for boundary in [MatchBoundary::Any, MatchBoundary::Word] {
+            let mut want = Vec::new();
+            si.for_each_match(&text, boundary, |s, e, id| want.push((s, e, id)));
+            let mut got = Vec::new();
+            idx.for_each_match(&text, boundary, |s, e, id| got.push((s, e, id)));
+            assert_eq!(got, want, "{boundary:?}");
+            assert!(boundary == MatchBoundary::Word || got.len() > SCAN_WINDOW);
+        }
+    }
 
     /// Every shape the build and the walks have a case for: the empty key, NUL, one to four bytes
     /// a character, the planes past the first, keys that are prefixes of keys, a lone leaf under

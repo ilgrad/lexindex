@@ -69,6 +69,15 @@ All notable changes to this project are documented here. The format follows
   about 39 for each byte of its longest key. It is asked only for a level wide enough to split now;
   the blob is the same.
 
+- **`DoubleArrayIndex`'s scans held ten bytes of heap for each byte of a long text.**
+  `for_each_occurrence` and `for_each_match` (Python's `occurrences` and `matches`) decoded a text
+  longer than 256 bytes whole before the first walk, a label and a byte offset for each character
+  in arrays sized for one for every byte: 1 000 000 050 bytes for a text of 100 MB. They now
+  decode 1 024 characters at a time and keep only what a walk still reads, and a walk longer than
+  that grows the window. On that text a scan holds 10 250 bytes and reports the same matches; over
+  English and over Chinese words it runs 2.0 % fewer to 7.7 % more instructions a byte, counted
+  and not yet timed.
+
 ### Changed
 
 - **The batch paths prefetch on aarch64.** Every software prefetch in the crate ends in two helpers,

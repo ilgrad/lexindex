@@ -673,6 +673,22 @@ def test_matches_is_the_leftmost_longest_scan_in_character_offsets():
             idx.matches("new york", True)
 
 
+def test_the_double_array_scans_a_text_of_many_windows_as_string_index_does():
+    """Past 256 bytes the double array decodes a window of characters at a time; over a text of
+    many windows, with a key longer than one, its character offsets are `StringIndex`'s."""
+    long = "ab" * 1500
+    keys = ["a", "ab", "ba", "中b", "😀", "😀a", "é", " a", long]
+    text = "".join("ab中ba😀 é"[i % 8] for i in range(12_000))
+    text = text[:5000] + long + text[5000:] + long
+    da, si = lexindex.DoubleArrayIndex(keys), lexindex.StringIndex(keys)
+    assert da.occurrences(text) == si.occurrences(text)
+    for word_boundary in (False, True):
+        assert da.matches(text, word_boundary=word_boundary) == si.matches(
+            text, word_boundary=word_boundary
+        )
+    assert [text[s:e] for s, e, _ in da.matches(text) if e - s > 2] == [long, long]
+
+
 def test_dict_index_build_to_file_writes_what_the_constructor_would(tmp_path):
     words = [f"token-{i * 7919 % 10007:05}" for i in range(20_000)]  # duplicates fold
     distinct = sorted(set(words))
