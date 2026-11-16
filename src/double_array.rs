@@ -1827,6 +1827,12 @@ mod tests {
             let mut got = Vec::new();
             da.for_each_occurrence(q, |start, end, id| got.push((start, end, id)));
             assert_eq!(got, want, "occurrences in {q:?}");
+            for boundary in [MatchBoundary::Any, MatchBoundary::Word] {
+                let (mut got, mut want) = (Vec::new(), Vec::new());
+                da.for_each_match(q, boundary, |start, end, id| got.push((start, end, id)));
+                si.for_each_match(q, boundary, |start, end, id| want.push((start, end, id)));
+                assert_eq!(got, want, "{boundary:?} matches in {q:?}");
+            }
         }
     }
 
@@ -1838,10 +1844,18 @@ mod tests {
         check(&rest, &texts());
         check(&[String::new()], &texts());
         check(&[], &texts());
-        // A text past the stack buffers.
-        let long: String = std::iter::repeat_n("北京大学生😀abc", 40).collect();
-        assert!(long.len() > STACK_TEXT);
+        // A text past the stack buffers and across two refills of the window.
+        let long: String = std::iter::repeat_n("北京大学生😀abc", 300).collect();
+        assert!(long.chars().count() > 2 * SCAN_WINDOW);
         check(&keys(), &[long]);
+    }
+
+    /// A walk longer than the window grows it to fit, over keys few and short enough for Miri.
+    #[test]
+    fn a_walk_longer_than_the_window_grows_it() {
+        let grown = format!("北{}", "a".repeat(SCAN_WINDOW + 50));
+        let text = format!("{grown}{grown}b");
+        check(&[grown, "a".to_owned(), "北".to_owned()], &[text]);
     }
 
     /// `place` takes the AVX2 copy where the CPU has one; the baseline copy places every row alike.

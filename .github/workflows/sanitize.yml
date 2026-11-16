@@ -66,18 +66,23 @@ jobs:
           cargo +nightly miri test --no-default-features --lib blob::
           cargo +nightly miri test --no-default-features --lib subsequence::
       # `DoubleArrayIndex` reads its slots and its code table without a bounds check once a load has
-      # walked them, and its occurrence walk decodes a text into `MaybeUninit` buffers -- a read of
-      # an entry never written is invisible to ASan. `agrees_with_string_index` runs every walk
-      # against `StringIndex`'s answers, through both buffers, on the characters at the ends of the
-      # code table (U+FFFF, U+10FFFF) and with the empty key in and out; 1 420 s measured.
+      # walked them, and its scans decode a short text into `MaybeUninit` buffers -- a read of an
+      # entry never written is invisible to ASan -- and a long one into a window they refill while
+      # a walk reads it. `agrees_with_string_index` runs every walk, the occurrence scan and the
+      # match scan under both boundaries, against `StringIndex`'s answers, on texts on the stack and
+      # across two refills, on the characters at the ends of the code table (U+FFFF, U+10FFFF) and
+      # with the empty key in and out; 1 420 s measured before the match scan joined it.
+      # `a_walk_longer_than_the_window_grows_it` makes a walk outgrow the window, over three keys.
       # The module's other tests build over the same keys, whose count of characters up to U+10FFFF
-      # takes minutes a build here, and walk nothing this one does not.
+      # takes minutes a build here, or scan long runs of a long key from each of their characters,
+      # and walk nothing these two do not.
       - name: cargo miri test (the double array's walks)
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
         run: |
-          cargo +nightly miri test --no-default-features --lib \
-            double_array::tests::agrees_with_string_index
+          cargo +nightly miri test --no-default-features --lib -- \
+            double_array::tests::agrees_with_string_index \
+            double_array::tests::a_walk_longer_than_the_window_grows_it
       # `DictIndex::route_microblocks` fills a `OnceLock` through `&self` while other threads look
       # keys up through the same index, some before the words are in and some after: the
       # interpreter's scheduler interleaves them and its race detector checks every access.
