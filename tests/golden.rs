@@ -761,16 +761,21 @@ fn the_fuzz_shims_accept_a_real_blob() {
 }
 
 /// The build target reads the same seeds as keys, one a line, after a byte of options and up to
-/// 4 KiB: every file spells some key set, and `golden-keys.txt` is a real one, the lines of its
-/// first 4 KiB, here under each of the four families the top two bits of that byte pick. A seed
-/// the oracle disagrees with fails here before a fuzzer reports it.
+/// 4 KiB: every file spells some key set, under its own family and the keyless hash indexes', and
+/// `golden-keys.txt` is a real one, the lines of its first 4 KiB, here under each of the four
+/// families the top two bits of that byte pick. A seed the oracle disagrees with fails here
+/// before a fuzzer reports it.
 #[cfg(all(feature = "fuzzing", feature = "mph"))]
 #[test]
 fn the_build_target_holds_every_seed_to_its_oracle() {
     let dir = data("");
     let mut seeds = 0;
     for entry in std::fs::read_dir(&dir).unwrap() {
-        let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+        let mut bytes = std::fs::read(entry.unwrap().path()).unwrap();
+        assert!(lexindex::fuzzing::build_differential(&bytes) > 0);
+        // Again under the keyless hash indexes, which also take the lines as bytes: a blob's are
+        // rarely UTF-8.
+        bytes[0] |= 0xc0;
         assert!(lexindex::fuzzing::build_differential(&bytes) > 0);
         seeds += 1;
     }

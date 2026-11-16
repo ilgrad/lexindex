@@ -3,11 +3,13 @@
 //!
 //! The oracle is the input's distinct keys sorted in byte order, which is what every ordered
 //! index numbers by. The keyless hash indexes are held to the same keys grouped by their 128-bit
-//! hash pair, since two keys equal in both hashes are one key to them by contract.
+//! hash pair, since two keys equal in both hashes are one key to them by contract, and again to
+//! the input's raw lines, which they take as bytes whatever the encoding.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt::Debug;
 
-use crate::hash::hash_pair;
+use crate::hash::hash_pair_bytes;
 use crate::{
     ClosedHashIndex, CompactHashIndex, DictIndex, DoubleArrayIndex, HashedDictIndex,
     PerfectHashIndex, StringIndex,
@@ -71,7 +73,8 @@ impl Oracle<'_> {
 /// Build the double array and one other family over the keys `data` spells, compare each index
 /// with the oracle, write it out, load it back and compare again. The first byte picks the family
 /// (its top two bits), the dictionary's block and a fingerprint width; the rest, up to [`INPUT`]
-/// bytes in all, is UTF-8, lossily, one key a line. Returns the distinct keys.
+/// bytes in all, is UTF-8, lossily, one key a line. The keyless hash indexes are also built over
+/// the same lines as bytes, which a valid UTF-8 input spells alike. Returns the distinct keys.
 ///
 /// One family an input, not all of them: a dictionary's build trains its symbol table, which
 /// cost more than the other builds together, and the double array, whose build changes next, is
@@ -116,13 +119,21 @@ pub(crate) fn build_and_compare(data: &[u8]) -> usize {
         0 => string_index(&keys, &o),
         1 => {
             let dict = dict_index(&keys, &o, block);
-            hashed_dict(dict, &o, &hash_groups(&o), HASHED_BITS[width]);
+            let groups = hash_groups(o.sorted.iter().copied());
+            hashed_dict(dict, &o, &groups, HASHED_BITS[width]);
         }
         2 => perfect_hash(&keys, &o),
         _ => {
-            let groups = hash_groups(&o);
-            compact_hash(&keys, &o, &groups, COMPACT_BITS[width]);
-            closed_hash(&keys, &o, &groups);
+            let groups = hash_groups(o.sorted.iter().copied());
+            let compact = compact_hash(&keys, &o, &groups, COMPACT_BITS[width]);
+            let closed = closed_hash(&keys, &o, &groups);
+            let of_bytes = hashes_of_bytes(rest, COMPACT_BITS[width]);
+            if std::str::from_utf8(rest).is_ok() {
+                assert!(
+                    of_bytes == (compact, closed),
+                    "valid UTF-8 keys built other hash blobs as bytes than as strings"
+                );
+            }
         }
     }
     o.sorted.len()
@@ -286,16 +297,19 @@ fn perfect_hash(keys: &[&str], o: &Oracle) {
 }
 
 /// The keys grouped by their hash pair: what the keyless indexes can tell apart.
-fn hash_groups<'a>(o: &Oracle<'a>) -> Vec<Vec<&'a str>> {
-    let mut by_pair: HashMap<(u64, u64), Vec<&str>> = HashMap::new();
-    for k in &o.sorted {
-        by_pair.entry(hash_pair(k)).or_default().push(k);
+fn hash_groups<'a, K: AsRef<[u8]> + ?Sized>(keys: impl Iterator<Item = &'a K>) -> Vec<Vec<&'a K>> {
+    let mut by_pair: HashMap<(u64, u64), Vec<&K>> = HashMap::new();
+    for k in keys {
+        by_pair
+            .entry(hash_pair_bytes(k.as_ref()))
+            .or_default()
+            .push(k);
     }
     by_pair.into_values().collect()
 }
 
 /// Every group of keys answers one id of its own, the ids `0..groups.len()`.
-fn assert_dense(what: &str, groups: &[Vec<&str>], id: impl Fn(&str) -> u32) {
+fn assert_dense<K: Debug + ?Sized>(what: &str, groups: &[Vec<&K>], id: impl Fn(&K) -> u32) {
     let mut seen = HashSet::new();
     for g in groups {
         let first = id(g[0]);
@@ -314,7 +328,8 @@ fn assert_dense(what: &str, groups: &[Vec<&str>], id: impl Fn(&str) -> u32) {
     }
 }
 
-fn compact_hash(keys: &[&str], o: &Oracle, groups: &[Vec<&str>], bits: u32) {
+/// Returns the blob.
+fn compact_hash(keys: &[&str], o: &Oracle, groups: &[Vec<&str>], bits: u32) -> Vec<u8> {
     let idx = CompactHashIndex::build_bits(keys, bits).expect("a compact hash builds");
     let blob = idx.to_bytes().expect("a compact hash writes its blob");
     let back = CompactHashIndex::from_bytes(&blob).expect("a compact hash loads its blob");
@@ -336,9 +351,11 @@ fn compact_hash(keys: &[&str], o: &Oracle, groups: &[Vec<&str>], bits: u32) {
         let want: Vec<_> = probes.iter().map(|q| idx.id(q)).collect();
         assert_eq!(idx.ids_of(&probes), want, "compact hash: ids_of");
     }
+    blob
 }
 
-fn closed_hash(keys: &[&str], o: &Oracle, groups: &[Vec<&str>]) {
+/// Returns the blob.
+fn closed_hash(keys: &[&str], o: &Oracle, groups: &[Vec<&str>]) -> Vec<u8> {
     let idx = ClosedHashIndex::build(keys).expect("a closed hash builds");
     let blob = idx.to_bytes();
     let back = ClosedHashIndex::from_bytes(&blob).expect("a closed hash loads its blob");
@@ -353,6 +370,87 @@ fn closed_hash(keys: &[&str], o: &Oracle, groups: &[Vec<&str>]) {
         let want: Vec<_> = probes.iter().map(|q| idx.id(q)).collect();
         assert_eq!(idx.ids_of(&probes), want, "closed hash: ids_of");
     }
+    blob
+}
+
+/// The two keyless hash indexes over `input`'s lines as bytes, invalid UTF-8 and all, held to
+/// those lines grouped by hash pair as the string-keyed builds are to theirs. Returns the compact
+/// blob and the closed one.
+fn hashes_of_bytes(input: &[u8], bits: u32) -> (Vec<u8>, Vec<u8>) {
+    let keys: Vec<&[u8]> = input.split(|&b| b == b'\n').collect();
+    let sorted: BTreeSet<&[u8]> = keys.iter().copied().collect();
+    let groups = hash_groups(sorted.iter().copied());
+    // Not keys: each key with a byte more, a NUL more, one byte less.
+    let mut strangers = Vec::new();
+    for k in &sorted {
+        for s in [
+            [k, &b"a"[..]].concat(),
+            [k, &b"\0"[..]].concat(),
+            k[..k.len().saturating_sub(1)].to_vec(),
+        ] {
+            if !sorted.contains(s.as_slice()) {
+                strangers.push(s);
+            }
+        }
+    }
+    let probes: Vec<&[u8]> = sorted
+        .iter()
+        .copied()
+        .chain(strangers.iter().map(Vec::as_slice))
+        .collect();
+
+    let idx = CompactHashIndex::build_bits_bytes(&keys, bits).expect("a compact hash builds");
+    let compact = idx.to_bytes().expect("a compact hash writes its blob");
+    let back = CompactHashIndex::from_bytes(&compact).expect("a compact hash loads its blob");
+    for idx in [&idx, &back] {
+        let n = idx.len();
+        assert_eq!(n, groups.len(), "compact hash over bytes: len");
+        assert_dense("compact hash over bytes", &groups, |k| {
+            let id = idx
+                .id_bytes(k)
+                .expect("compact hash over bytes: a member is found");
+            assert_eq!(
+                idx.id_unchecked_bytes(k),
+                id,
+                "compact hash over bytes: id_unchecked_bytes({k:?})"
+            );
+            id
+        });
+        for q in &strangers {
+            assert!(
+                idx.id_bytes(q).is_none_or(|id| (id as usize) < n),
+                "compact hash over bytes: id_bytes({q:?})"
+            );
+        }
+        let want: Vec<_> = probes.iter().map(|q| idx.id_bytes(q)).collect();
+        assert_eq!(
+            idx.ids_of_bytes(&probes),
+            want,
+            "compact hash over bytes: ids_of_bytes"
+        );
+    }
+
+    let idx = ClosedHashIndex::build_bytes(&keys).expect("a closed hash builds");
+    let closed = idx.to_bytes();
+    let back = ClosedHashIndex::from_bytes(&closed).expect("a closed hash loads its blob");
+    for idx in [&idx, &back] {
+        let n = idx.len();
+        assert_eq!(n, groups.len(), "closed hash over bytes: len");
+        assert_dense("closed hash over bytes", &groups, |k| idx.id_bytes(k));
+        for q in &strangers {
+            assert!(
+                (idx.id_bytes(q) as usize) < n,
+                "closed hash over bytes: id_bytes({q:?})"
+            );
+        }
+        let want: Vec<_> = probes.iter().map(|q| idx.id_bytes(q)).collect();
+        assert_eq!(
+            idx.ids_of_bytes(&probes),
+            want,
+            "closed hash over bytes: ids_of_bytes"
+        );
+    }
+    (compact, closed)
 }
 
 fn hashed_dict(dict: DictIndex, o: &Oracle, groups: &[Vec<&str>], bits: u32) {

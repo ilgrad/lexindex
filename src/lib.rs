@@ -281,7 +281,9 @@ pub mod fuzzing {
     /// fails as a wrong id. Every ordered index answers ranks, the double array's walks report
     /// the keys the query starts with, and sorted input builds the same bytes; the hash indexes
     /// answer each key's own id and number the keys densely, the keyless ones counting two keys
-    /// equal in both hashes as one, as documented.
+    /// equal in both hashes as one, as documented. The keyless ones are built over the input's
+    /// lines as bytes as well, invalid UTF-8 included, and over a valid UTF-8 input the two
+    /// builds write the same blob.
     pub fn build_differential(data: &[u8]) -> usize {
         crate::differential::build_and_compare(data)
     }
